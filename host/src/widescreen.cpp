@@ -220,6 +220,9 @@ namespace {
     BubbleShift bubble_shifts[8] = {};
     uint32_t bubble_current = 0;   // the bubble func_1516B6BC is drawing, or 0
     float bubble_current_shift = 0.0f;
+    // Drawing its text (func_1516C934): the text's icons (censored swears' symbols, buttons) are
+    // sprites laid out by func_15095B08 too, from the text's pen, which the shift already moved.
+    bool bubble_drawing_text = false;
     float bubble_min_x = 0.0f, bubble_max_x = 0.0f;
     float bubble_left_bound = 0.0f, bubble_right_bound = 0.0f;
 
@@ -245,6 +248,7 @@ namespace {
 extern "C" void conker_bubble_draw_begin(uint8_t* rdram, recomp_context* ctx) {
     bubble_current = (uint32_t)ctx->r5;
     bubble_current_shift = 0.0f;
+    bubble_drawing_text = false;
     bubble_min_x = INFINITY;
     bubble_max_x = -INFINITY;
     const BubbleShift* entry = find_bubble_shift(bubble_current, false);
@@ -258,6 +262,7 @@ extern "C" void conker_bubble_draw_begin(uint8_t* rdram, recomp_context* ctx) {
 extern "C" void conker_bubble_draw_end(uint8_t* rdram, recomp_context* ctx) {
     const uint32_t bubble = bubble_current;
     bubble_current = 0;
+    bubble_drawing_text = false;
     if (bubble == 0 || !(bubble_max_x > bubble_min_x) || !(bubble_right_bound > bubble_left_bound)) {
         return;
     }
@@ -278,7 +283,9 @@ extern "C" void conker_bubble_draw_end(uint8_t* rdram, recomp_context* ctx) {
 
 // func_15095B08 just before it stores the layout: the left edge $f20, width $f16; $v0 the camera.
 extern "C" void conker_bubble_layout(uint8_t* rdram, recomp_context* ctx) {
-    if (bubble_current == 0) {
+    // Not the text's icons: moved twice, a censored swear's symbols piled up a word to the side
+    // of their gap (and counted in the bubble's extent).
+    if (bubble_current == 0 || bubble_drawing_text) {
         return;
     }
     const gpr camera = ctx->r2;
@@ -300,6 +307,7 @@ extern "C" void conker_bubble_layout(uint8_t* rdram, recomp_context* ctx) {
 extern "C" void conker_bubble_text(uint8_t* rdram, recomp_context* ctx) {
     if (bubble_current != 0 && (uint32_t)ctx->r18 == bubble_current) {
         ctx->f26.fl += bubble_current_shift;
+        bubble_drawing_text = true;
     }
 }
 
