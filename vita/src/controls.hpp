@@ -57,6 +57,7 @@ namespace conker::vita::controls {
         bool skip_intro = false;   // Extras: boot to the bar, a press from the main menu
         bool cheat_health = false, cheat_lives = false, cheat_cash = false;
         bool native60 = false; // the game's logic run at 60 Hz where it has the time (native60.cpp; off: the original 30 fps cap)
+        bool aim_lock_on = true;   // aiming locks on to enemies (the shotgun's zombies), turning the aim and the camera (the original)
         bool camera_avoid_walls = false; // the follow camera's view pulled in towards Conker where a wall is between them (off: the game's)
     };
 

@@ -530,6 +530,33 @@ func = "func_15120158"
 before_vram = 0x15120E8C
 text = "{ extern void conker_look_currents(uint8_t*, recomp_context*); conker_look_currents(rdram, ctx); }"
 
+# The shotgun (host/src/look_aim.cpp, upstream's issue #84 for the Vita's settings). With Aim with the
+# camera stick, R alone shows the laser sight as R and Z do: after R alone's movement in Conker's state
+# 0x3B (func_15063E84 returned, $s0 Conker), and its walk (func_15064B94 picked 0x224 in $v1) as R and
+# Z's 0x31B. Aim lock-on: func_15063A38 turns the aim toward an enemy with func_150639BC while +0x84 of
+# $a0's +0x31C is set ($t1, tested at 0x15063A80); with the setting Off the flag reads as clear.
+[[patches.hook]]
+func = "func_15065A5C"
+before_vram = 0x15069028
+text = "{ extern void conker_shotgun_laser(uint8_t*, recomp_context*); conker_shotgun_laser(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_15064B94"
+before_vram = 0x150651FC
+text = "{ extern void conker_shotgun_laser_walk(uint8_t*, recomp_context*); conker_shotgun_laser_walk(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_15063A38"
+before_vram = 0x15063A80
+text = "{ extern void conker_aim_lock_on(uint8_t*, recomp_context*); conker_aim_lock_on(rdram, ctx); }"
+
+# And the view looks the way the aim does: func_1512C490 (in func_151284C4) has copied the look-at
+# point and the eye into the view's (+0x2E0, +0x2EC; $s0 the camera).
+[[patches.hook]]
+func = "func_1512C490"
+before_vram = 0x1512C640
+text = "{ extern void conker_look_view(uint8_t*, recomp_context*); conker_look_view(rdram, ctx); }"
+
 # The second aiming mode (func_15126378: aiming that doesn't go through the look mode, e.g. the
 # sniper scope, the magnum and throwables) reads the stick itself, into its own yaw and pitch ($t0 + 0x174 and
 # + 0x178). Every path meets at 0x15126EA0 with the turn in $f14 (yaw, subtracted) and $f12

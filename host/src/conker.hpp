@@ -209,6 +209,10 @@ namespace conker {
     bool vita_aim_invert_y();
     // Player 1 aims this game frame (the look mode or the second aiming mode ran).
     void vita_note_aiming();
+    // Aim with the camera stick: on, and player 1 aiming now (the sticks are swapped).
+    bool vita_swap_sticks_now();
+    // Aim lock-on: whether aiming locks on to enemies, as the original (the shotgun's zombies).
+    bool vita_aim_lock_on();
     // The Vita port's Extras (host/src/extras.cpp).
     bool vita_skip_intro();
     bool vita_cheat_health();

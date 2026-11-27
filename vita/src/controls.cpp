@@ -288,6 +288,7 @@ namespace conker::vita::controls {
             // Up to 1.x the Frame rate setting was frame interpolation: on there means 60 now.
             else if (!std::strcmp(key, "Interpolation")) old_interpolation = std::atoi(a) != 0;
             else if (!std::strcmp(key, "CameraAvoidWalls")) config.camera_avoid_walls = std::atoi(a) != 0;
+            else if (!std::strcmp(key, "AimLockOn")) config.aim_lock_on = std::atoi(a) != 0;
             else if (!std::strcmp(key, "SkipIntro")) config.skip_intro = std::atoi(a) != 0;
             else if (!std::strcmp(key, "InfiniteHealth")) config.cheat_health = std::atoi(a) != 0;
             else if (!std::strcmp(key, "InfiniteLives")) config.cheat_lives = std::atoi(a) != 0;
@@ -315,12 +316,12 @@ namespace conker::vita::controls {
             if (b != Input::None) std::fprintf(f, "%s = %s, %s\n", n64_names[i], input_names[(int)a], input_names[(int)b]);
             else std::fprintf(f, "%s = %s\n", n64_names[i], input_names[(int)a]);
         }
-        std::fprintf(f, "Stick = %s\nDeadzone = %d\nSensitivity = %d\nInvertX = %d\nInvertY = %d\nInvertOtherX = %d\nInvertOtherY = %d\nStickThreshold = %d\nWidescreen = %d\nCutscene4x3 = %d\nCutsceneSkip = %d\nLanguage = %d\nLanguageChosen = %d\nCensored = %d\nFrameRate60 = %d\nSkipIntro = %d\nInfiniteHealth = %d\nInfiniteLives = %d\nMaxCash = %d\nAimInvertX = %d\nAimInvertY = %d\nAimCameraStick = %d\nCameraAvoidWalls = %d\n",
+        std::fprintf(f, "Stick = %s\nDeadzone = %d\nSensitivity = %d\nInvertX = %d\nInvertY = %d\nInvertOtherX = %d\nInvertOtherY = %d\nStickThreshold = %d\nWidescreen = %d\nCutscene4x3 = %d\nCutsceneSkip = %d\nLanguage = %d\nLanguageChosen = %d\nCensored = %d\nFrameRate60 = %d\nSkipIntro = %d\nInfiniteHealth = %d\nInfiniteLives = %d\nMaxCash = %d\nAimInvertX = %d\nAimInvertY = %d\nAimCameraStick = %d\nCameraAvoidWalls = %d\nAimLockOn = %d\n",
             config.stick == StickSource::Right ? "Right" : "Left", config.deadzone, config.sensitivity,
             config.invert_x ? 1 : 0, config.invert_y ? 1 : 0, config.invert_other_x ? 1 : 0, config.invert_other_y ? 1 : 0, config.stick_threshold, config.widescreen ? 1 : 0,
             config.cutscene_4x3 ? 1 : 0, config.cutscene_skip, config.language, config.language_chosen ? 1 : 0, config.censored ? 1 : 0, config.native60 ? 1 : 0,
             config.skip_intro ? 1 : 0, config.cheat_health ? 1 : 0, config.cheat_lives ? 1 : 0, config.cheat_cash ? 1 : 0,
-            config.aim_invert_x ? 1 : 0, config.aim_invert_y ? 1 : 0, config.aim_camera_stick ? 1 : 0, config.camera_avoid_walls ? 1 : 0);
+            config.aim_invert_x ? 1 : 0, config.aim_invert_y ? 1 : 0, config.aim_camera_stick ? 1 : 0, config.camera_avoid_walls ? 1 : 0, config.aim_lock_on ? 1 : 0);
         std::fclose(f);
         return true;
     }
@@ -367,5 +368,7 @@ namespace conker {
     bool vita_cheat_cash() { return vita::controls::current().cheat_cash; }
     bool vita_aim_invert_x() { return vita::controls::current().aim_invert_x; }
     bool vita_aim_invert_y() { return vita::controls::current().aim_invert_y; }
+    bool vita_aim_lock_on() { return vita::controls::current().aim_lock_on; }
+    bool vita_swap_sticks_now() { return vita::controls::current().aim_camera_stick && vita::controls::aiming_now(); }
     void vita_note_aiming() { vita::controls::last_aim_us.store(sceKernelGetProcessTimeWide(), std::memory_order_relaxed); }
 }

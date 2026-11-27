@@ -371,6 +371,99 @@ namespace {
 }
 #endif
 
+// The shotgun in Spooky, on the Vita (upstream's issue #84, cae95eb, for the Vita's settings):
+// - Aim lock-on Off: func_15063A38 turns the aim (+0x12 of $a0's +0x31C, an s16) by the stick each
+//   frame, or, while +0x84 of that struct is set (an enemy to lock on to: the zombies), straight toward
+//   the target with func_150639BC, whatever the stick does; the look mode works the camera's yaw out
+//   from the aim, so the view swung toward the zombies by itself. At 0x15063A80 $t1 holds the flag,
+//   about to be tested: with the setting Off it reads as clear.
+// - Aim with the camera stick On: R alone shows the laser sight and the gun-up walk, as R and Z do
+//   (+0x8A of +0x31C |= 0x20, D_800CC2B0 = 1, +0x1B4 |= 4, the walk 0x224 played as 0x31B), so Conker
+//   can move with it; he keeps facing where the view looks and walks the way the movement stick
+//   points (conker_look_targets), and the view follows the aim (conker_look_currents,
+//   conker_look_view): left to the game, walking with the C-buttons swung the camera.
+#if defined(__vita__)
+namespace {
+    // Player 1's camera (+0x23D 0), aiming with the sticks swapped.
+    bool vita_swapped(uint8_t* rdram, gpr camera) {
+        return MEM_BU(0x23D, camera) == 0 && conker::vita_swap_sticks_now();
+    }
+    // The aim's yaw for the view this frame (conker_look_currents to conker_look_view).
+    float swap_view_yaw = 0.0f;
+    bool swap_view_yaw_set = false;
+
+    bool shotgun_laser_on_r(uint8_t* rdram) {
+        if (!conker::vita_swap_sticks_now()) {
+            return false;
+        }
+        const uint32_t held = (uint32_t)MEM_W(0, (gpr)(int32_t)0x800CC290);  // player 1's buttons
+        return (held & 0x10) && !(held & 0x2000);  // R, not Z
+    }
+
+    void show_shotgun_laser(uint8_t* rdram, gpr conker) {
+        if (!shotgun_laser_on_r(rdram)) {
+            return;
+        }
+        const gpr state = (gpr)(int32_t)MEM_W(0x31C, conker);
+        MEM_B(0x8A, state) = (int8_t)(MEM_BU(0x8A, state) | 0x20);
+        MEM_B(0, (gpr)(int32_t)0x800CC2B0) = 1;
+        MEM_B(0x1B4, state) = (int8_t)(MEM_BU(0x1B4, state) | 4);
+    }
+}
+#endif
+
+extern "C" void conker_aim_lock_on(uint8_t* rdram, recomp_context* ctx) {
+#if defined(__vita__)
+    if (!conker::vita_aim_lock_on()) {
+        ctx->r9 = 0;
+    }
+#endif
+}
+
+// After R alone's movement in the shotgun's state 0x3B (func_15065A5C, func_15063E84 returned, at
+// 0x15069028; $s0 Conker).
+extern "C" void conker_shotgun_laser(uint8_t* rdram, recomp_context* ctx) {
+#if defined(__vita__)
+    show_shotgun_laser(rdram, ctx->r16);
+#endif
+}
+
+// R alone's walk in state 0x3B (func_15064B94 picked 0x224 in $v1 at 0x150651FC) is R and Z's, 0x31B.
+extern "C" void conker_shotgun_laser_walk(uint8_t* rdram, recomp_context* ctx) {
+#if defined(__vita__)
+    if (shotgun_laser_on_r(rdram) && (uint32_t)ctx->r3 == 0x224) {
+        ctx->r3 = 0x31B;
+    }
+#endif
+}
+
+// func_1512C490 has copied the look-at point and the eye into the view's (+0x2E0, +0x2EC from +0x2F8;
+// $s0 the camera, before 0x1512C640). The aiming camera's eye follows Conker a little behind while the
+// look-at point moves with him at once, so walking turned the view. With the sticks swapped the look-at
+// point is turned about the eye to the aim's direction across the ground (the view's yaw, atan2 of z
+// over x, is 270 degrees less the look mode's); its distance and height stay, and so does the eye.
+extern "C" void conker_look_view(uint8_t* rdram, recomp_context* ctx) {
+#if defined(__vita__)
+    const gpr camera = ctx->r16;
+    if (!vita_swapped(rdram, camera)) {
+        swap_view_yaw_set = false;
+        return;
+    }
+    const float ex = read_float(rdram, camera, 0x2F8), ez = read_float(rdram, camera, 0x300);
+    const float dx = read_float(rdram, camera, 0x2E0) - ex, dz = read_float(rdram, camera, 0x2E8) - ez;
+    const float across = std::sqrt(dx * dx + dz * dz);
+    if (across < 1.0f) {
+        return;
+    }
+    constexpr float degrees_to_radians = 3.14159265358979f / 180.0f;
+    const float aim_yaw = swap_view_yaw_set ? swap_view_yaw : read_float(rdram, camera, current_yaw);
+    swap_view_yaw_set = false;
+    const float yaw = (270.0f - aim_yaw) * degrees_to_radians;
+    write_float(rdram, camera, 0x2E0, ex + std::cos(yaw) * across);
+    write_float(rdram, camera, 0x2E8, ez + std::sin(yaw) * across);
+#endif
+}
+
 // The second aiming mode's stick (func_15126378, at 0x15126EA0; $s0 is the camera): the yaw's turn in
 // $f14 is about to be subtracted and the pitch's in $f12 added, in degrees, the same directions as
 // the look mode's stick (X normal, Y inverted), so the same setting turns them around. Some states
@@ -437,6 +530,34 @@ extern "C" void conker_look_targets(uint8_t* rdram, recomp_context* ctx) {
     frame = Frame{};
     const float units_per_degree = aim_units_per_degree;
     aim_units_per_degree = 0.0f;
+#if defined(__vita__)
+    if (vita_swapped(rdram, ctx->r16)) {
+        show_shotgun_laser(rdram, (gpr)(int32_t)MEM_W(0x3D0, ctx->r16));
+    }
+    // Aim with the camera stick moves Conker like a shooter's character: he keeps facing where the view
+    // looks, so the aim stays on the crosshair, and walks the way the movement stick (the C-buttons
+    // here) points from the view's forward. The view's yaw is his facing (+0x7A of +0x3D0) less the
+    // aiming angle (+0x12 of +0x3D4): each frame the whole angle goes into his facing and his moving
+    // angle (+0x76), which the game walks him along, is set to the way pressed. Left to the game he
+    // turned his body toward the way he walked, which the aim could only make up to about 49 degrees.
+    if (units_per_degree != 0.0f && vita_swapped(rdram, ctx->r16)) {
+        constexpr uint32_t c_up = 0x0008, c_down = 0x0004, c_left = 0x0002, c_right = 0x0001;
+        const uint32_t held = (uint32_t)MEM_HU(0, (gpr)(int32_t)MEM_W(0x36C, ctx->r16));
+        const int dx = ((held & c_right) ? 1 : 0) - ((held & c_left) ? 1 : 0);
+        const int dy = ((held & c_up) ? 1 : 0) - ((held & c_down) ? 1 : 0);
+        if (dx != 0 || dy != 0) {
+            const int32_t offset = (int32_t)std::lround(std::atan2(-(double)dx, (double)dy) * 32768.0 / 3.14159265358979);
+            const gpr aim = (gpr)(int32_t)MEM_W(0x3D4, ctx->r16);
+            const gpr conker = (gpr)(int32_t)MEM_W(0x3D0, ctx->r16);
+            const double facing_per_angle = (65536.0 / 360.0) / units_per_degree;
+            const int32_t angle = (int32_t)MEM_H(0x12, aim);
+            const uint16_t view = (uint16_t)((uint32_t)MEM_HU(0x7A, conker) - (uint32_t)std::lround(angle * facing_per_angle));
+            MEM_H(0x7A, conker) = (int16_t)view;
+            MEM_H(0x12, aim) = 0;
+            MEM_H(0x76, conker) = (int16_t)(uint16_t)((uint32_t)view + (uint32_t)offset);
+        }
+    }
+#endif
 #if defined(CONKER_RT64)
     // Directions, all measured by playing: the yaw grows to the left and the pitch downward (the
     // game's stick is inverted: up looks down). The mouse's x grows to the right and its y
@@ -481,6 +602,19 @@ extern "C" void conker_look_targets(uint8_t* rdram, recomp_context* ctx) {
 
 // After the springs: $s0 is the look state, $t0 the targets (reloaded at 0x15120E28 or 0x15120E88).
 extern "C" void conker_look_currents(uint8_t* rdram, recomp_context* ctx) {
+#if defined(__vita__)
+    // Aim with the camera stick: the view's yaw is the aim's. Walking back and to the side swung the look
+    // mode's current yaw off its target (the aim still) and the spring pulled it back: the camera turned
+    // with the movement stick. The current yaw is set to the target with no speed left, and the target is
+    // kept for the view (conker_look_view).
+    if (vita_swapped(rdram, ctx->r16)) {
+        const float yaw = read_float(rdram, ctx->r8, target_yaw);
+        write_float(rdram, ctx->r16, current_yaw, yaw);
+        write_float(rdram, ctx->r8, yaw_velocity, 0.0f);
+        swap_view_yaw = yaw;
+        swap_view_yaw_set = true;
+    }
+#endif
 #if defined(CONKER_RT64)
     const gpr state = ctx->r16, targets = ctx->r8;
     if (option<Response>(options::stick_response) == Response::Direct) {

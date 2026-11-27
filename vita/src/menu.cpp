@@ -174,6 +174,7 @@ namespace conker::vita::menu {
                 toggle("Camera stick invert X", &Config::invert_other_x),
                 toggle("Camera stick invert Y", &Config::invert_other_y),
                 toggle("Aim with the camera stick", &Config::aim_camera_stick, "On", "Off (original)"),
+                toggle("Aim lock-on", &Config::aim_lock_on, "On (original)", "Off"),
                 toggle("Aiming left/right", &Config::aim_invert_x, "Inverted", "Normal (original)"),
                 toggle("Aiming up/down", &Config::aim_invert_y, "Inverted (original)", "Normal"),
                 toggle("Camera", &Config::camera_avoid_walls, "Avoids walls", "Original"),
