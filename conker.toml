@@ -178,6 +178,20 @@ func = "func_10008F24"
 before_vram = 0x10008F24
 text = "{ extern void conker_song_stopped(uint8_t*, recomp_context*); conker_song_stopped(rdram, ctx); }"
 
+# Which voices play the music (host/src/ultra_extras.cpp), for the Vita's split of the music from
+# the sound effects and speech: the virtual voice a sequence player starts (__n_CSPHandleMIDIMsg,
+# at its jal n_alSynAllocVoice, $a0 loaded), and once n_alAudioFrame has built the frame's list
+# (at its jal _n_collectPVoices), the physical voices playing those.
+[[patches.hook]]
+func = "__n_CSPHandleMIDIMsg"
+before_vram = 0x100143F0
+text = "{ extern void conker_music_voice_alloc(uint8_t*, recomp_context*); conker_music_voice_alloc(rdram, ctx); }"
+
+[[patches.hook]]
+func = "n_alAudioFrame"
+before_vram = 0x100196B8
+text = "{ extern void conker_music_voices_frame(uint8_t*, recomp_context*); conker_music_voices_frame(rdram, ctx); }"
+
 # func_1000480C: Rare's PIO copy from cartridge ROM (used by the ROM loader
 # func_10004514). It polls PI_STATUS, then reads the cartridge word by word
 # through (osRomBase | addr | 0xA0000000).
