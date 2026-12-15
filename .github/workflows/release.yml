@@ -15,6 +15,9 @@
 # release instead (drafts are only visible to the repository's collaborators). It has no
 # pull request trigger, so the ROM token is never exposed to code from forks.
 #
+# Tags of the PS Vita port (vX.Y.Z matching CONKER_PORT_VERSION in vita/CMakeLists.txt; its
+# releases are made on HenryKun55/conker-vita) are left alone: nothing is built for them.
+#
 # It uses no third-party actions (the repository only allows its owner's): git and the
 # GitHub CLI, both installed on GitHub's runners.
 name: release
@@ -40,13 +43,26 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
+      vita: ${{ steps.kind.outputs.vita }}
     steps:
-      # The launcher shows the version in host/src/main.cpp and mods are checked against it,
-      # so a release whose tag says otherwise would ship a build that misreports itself.
-      - name: Check the tag matches the version in the source
+      - name: Tell a Vita port tag
+        id: kind
         if: github.ref_type == 'tag'
         run: |
           git clone -q --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY" src
+          vita=$(sed -nE 's/^set\(CONKER_PORT_VERSION "([^"]+)"\).*/\1/p' src/vita/CMakeLists.txt 2>/dev/null)
+          if [ -n "$vita" ] && [ "${GITHUB_REF_NAME#[vV]}" = "$vita" ]; then
+            echo "Tag $GITHUB_REF_NAME is the Vita port's version $vita: nothing to build here"
+            echo "vita=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "vita=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The launcher shows the version in host/src/main.cpp and mods are checked against it,
+      # so a release whose tag says otherwise would ship a build that misreports itself.
+      - name: Check the tag matches the version in the source
+        if: github.ref_type == 'tag' && steps.kind.outputs.vita != 'true'
+        run: |
           # recomp::Version{ 0, 1, 1 } is 0.1.1, and a suffix is appended as written:
           # recomp::Version{ 0, 2, 0, "-rc1" } is 0.2.0-rc1.
           version=$(sed -nE 's/.*project_version = recomp::Version\{ *([0-9]+), *([0-9]+), *([0-9]+)(, *"([^"]*)")? *\}.*/\1.\2.\3\5/p' src/host/src/main.cpp)
@@ -62,6 +78,7 @@ jobs:
 
       - name: Create the draft release
         id: tag
+        if: steps.kind.outputs.vita != 'true'
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             tag=$GITHUB_REF_NAME
@@ -76,6 +93,7 @@ jobs:
 
   windows:
     needs: prepare
+    if: needs.prepare.outputs.vita != 'true'
     runs-on: windows-latest
     timeout-minutes: 150
     steps:
@@ -116,6 +134,7 @@ jobs:
 
   linux:
     needs: prepare
+    if: needs.prepare.outputs.vita != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -168,6 +187,7 @@ jobs:
 
   macos:
     needs: prepare
+    if: needs.prepare.outputs.vita != 'true'
     # Apple Silicon. macOS 15 rather than the newest, as the app (and the Homebrew
     # libraries bundled in it) can't run on a macOS older than the one it's built on.
     runs-on: macos-15
@@ -210,7 +230,7 @@ jobs:
 
   publish:
     needs: [prepare, windows, linux, macos]
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' && needs.prepare.outputs.vita != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Publish the release
