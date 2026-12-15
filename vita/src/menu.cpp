@@ -102,6 +102,7 @@ namespace conker::vita::menu {
             current().censored = kept.censored;
             current().native60 = kept.native60;
             current().camera_avoid_walls = kept.camera_avoid_walls;
+            current().free_camera = kept.free_camera;
             current().skip_intro = kept.skip_intro;
             current().cheat_health = kept.cheat_health;
             current().cheat_lives = kept.cheat_lives;
@@ -178,6 +179,7 @@ namespace conker::vita::menu {
                 toggle("Aiming left/right", &Config::aim_invert_x, "Inverted", "Normal (original)"),
                 toggle("Aiming up/down", &Config::aim_invert_y, "Inverted (original)", "Normal"),
                 toggle("Camera", &Config::camera_avoid_walls, "Avoids walls", "Original"),
+                toggle("Free camera (camera stick)", &Config::free_camera, "On", "Off (original)"),
             };
             static const std::vector<Row> game_rows = {
                 setting("Language (text)", [] { return std::string(language_names[std::clamp(current().language, 0, 5)]); },

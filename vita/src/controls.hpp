@@ -59,6 +59,7 @@ namespace conker::vita::controls {
         bool native60 = false; // the game's logic run at 60 Hz where it has the time (native60.cpp; off: the original 30 fps cap)
         bool aim_lock_on = true;   // aiming locks on to enemies (the shotgun's zombies), turning the aim and the camera (the original)
         bool camera_avoid_walls = false; // the follow camera's view pulled in towards Conker where a wall is between them (off: the game's)
+        bool free_camera = false;  // the camera stick turns and tilts the follow camera smoothly (vita_hooks.cpp; off: the C-buttons, the original)
     };
 
     // The state of the Vita's inputs at one poll.
@@ -79,6 +80,9 @@ namespace conker::vita::controls {
 
     // The N64 controller's buttons and stick (-1..1) for a state.
     void to_n64(const Config& cfg, const VitaState& s, uint16_t* buttons, float* x, float* y);
+    // The camera stick (the one not driving the N64's stick), -1..1 with right and down positive,
+    // turned around by its Invert X/Y, for the free camera; 0 while the menu is open.
+    void camera_stick(float* x, float* y);
 
     const char* input_name(Input input);
     const char* n64_name(N64 button);

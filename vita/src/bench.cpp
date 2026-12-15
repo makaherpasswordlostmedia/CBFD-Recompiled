@@ -25,6 +25,7 @@ namespace {
         uint32_t vita = 0; // Vita buttons ("@..."), before the remapping
         double hold = 0.25;
         int lx = -1, ly = -1; // the left stick ("~x/y/seconds", 0..255), before the remapping
+        int rx = -1, ry = -1; // the right stick ("^x/y/seconds")
     };
 
     bool enabled = false;
@@ -126,9 +127,21 @@ void conker::vita::bench::init() {
                     script.push_back(p);
                 }
             }
+            else if (!what.empty() && what[0] == '^') {
+                Press p{ t, 0, 0 };
+                double hold = 1.0;
+                if (std::sscanf(what.c_str() + 1, "%d/%d/%lf", &p.rx, &p.ry, &hold) >= 2) {
+                    p.hold = hold;
+                    script.push_back(p);
+                }
+            }
             else if (!what.empty() && what[0] == '@') {
+                // "@<buttons>" held a quarter of a second, "@<buttons>/<seconds>" that long.
                 uint32_t v = 0;
-                for (char c : what.substr(1)) {
+                double hold = 0.25;
+                const size_t slash = what.find('/');
+                if (slash != std::string::npos) hold = std::atof(what.c_str() + slash + 1);
+                for (char c : what.substr(1, slash == std::string::npos ? std::string::npos : slash - 1)) {
                     switch (c) {
                         case 'X': v |= SCE_CTRL_CROSS; break;
                         case 'O': v |= SCE_CTRL_CIRCLE; break;
@@ -144,7 +157,9 @@ void conker::vita::bench::init() {
                         case 'r': v |= SCE_CTRL_RTRIGGER; break;
                     }
                 }
-                script.push_back({ t, 0, v });
+                Press p{ t, 0, v };
+                p.hold = hold;
+                script.push_back(p);
             }
             else {
                 script.push_back({ t, parse_buttons(what) });
@@ -186,12 +201,25 @@ bool conker::vita::bench::scripted_stick(uint8_t* lx, uint8_t* ly) {
     return false;
 }
 
+bool conker::vita::bench::scripted_right_stick(uint8_t* rx, uint8_t* ry) {
+    if (!enabled) return false;
+    const double t = elapsed();
+    for (const Press& p : script) {
+        if (p.rx >= 0 && t >= p.time && t < p.time + p.hold) {
+            *rx = (uint8_t)p.rx;
+            *ry = (uint8_t)p.ry;
+            return true;
+        }
+    }
+    return false;
+}
+
 uint32_t conker::vita::bench::scripted_vita_buttons() {
     if (!enabled) return 0;
     const double t = elapsed();
     uint32_t b = 0;
     for (const Press& p : script) {
-        if (t >= p.time && t < p.time + 0.25) b |= p.vita;
+        if (t >= p.time && t < p.time + p.hold) b |= p.vita;
     }
     return b;
 }

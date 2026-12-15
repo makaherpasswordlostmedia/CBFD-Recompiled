@@ -14,6 +14,7 @@
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/touch.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/cpu.h>
 
 #include "vita_platform.hpp"
 #include "bench.hpp"
@@ -26,6 +27,41 @@
 // The Vita's state goes through the remapping (controls.cpp); SELECT twice opens the
 // menu (menu.cpp), and while it's open the game sees a released controller.
 extern "C" void conker_vita_register_thread(const char* name);
+
+// The console's fourth core is the system's: a game may not use it unless a kernel plugin
+// (CapUnlocker) lifts that, and there a thread gets ~50-65% of it. Asked once, with a thread
+// made for it that says which core it ran on (Vita3K always says no). The audio (the RSP's
+// audio tasks and the output) goes there when allowed, leaving core 2 to the expander.
+// ux0:data/conker/debug_core3 with "0": core 3 left alone even when allowed.
+namespace {
+    int core3_test(SceSize, void* at) {
+        **static_cast<int**>(at) = sceKernelGetCpuId();
+        return 0;
+    }
+}
+extern "C" int conker_vita_core3_mask() {
+    static const int mask = [] {
+        constexpr int system_core = 0x80000; // SCE_KERNEL_CPU_MASK_SYSTEM: the fourth core
+        if (FILE* f = std::fopen(CONKER_VITA_DATA_DIR "/debug_core3", "r")) {
+            const int c = std::fgetc(f);
+            std::fclose(f);
+            if (c == '0') {
+                std::fprintf(stderr, "[vita] core 3 left alone (debug_core3 = 0)\n");
+                return 0;
+            }
+        }
+        int core = -1, *at = &core;
+        const SceUID t = sceKernelCreateThread("core3_test", core3_test, 0x10000100, 4096, 0, system_core, nullptr);
+        int r = t < 0 ? t : sceKernelStartThread(t, sizeof(at), &at);
+        if (r >= 0) r = sceKernelWaitThreadEnd(t, nullptr, nullptr);
+        if (t >= 0) sceKernelDeleteThread(t);
+        const bool yes = r >= 0 && core == 3;
+        std::fprintf(stderr, "[vita] core 3 %s (%08X, ran on core %d): audio %s\n", yes ? "allowed" : "refused",
+                     unsigned(r), core, yes ? "on core 3" : "on cores 0-2");
+        return yes ? system_core : 0;
+    }();
+    return mask;
+}
 
 namespace controls = conker::vita::controls;
 namespace menu = conker::vita::menu;
@@ -60,6 +96,7 @@ void conker::vita::poll_input() {
     sceTouchPeek(SCE_TOUCH_PORT_BACK, &s.back, 1);
     s.pad.buttons |= conker::vita::bench::scripted_vita_buttons();
     conker::vita::bench::scripted_stick(&s.pad.lx, &s.pad.ly);
+    conker::vita::bench::scripted_right_stick(&s.pad.rx, &s.pad.ry);
     {
         std::lock_guard lock{input_mutex};
         state = s;
@@ -85,6 +122,32 @@ bool conker::vita::get_input(int controller_num, uint16_t* buttons, float* x, fl
     }
     *buttons |= conker::vita::bench::scripted_buttons();
     return true;
+}
+
+extern "C" void conker_vita_debug_sticks(uint8_t* out) {
+    std::lock_guard lock{input_mutex};
+    out[0] = state.pad.lx; out[1] = state.pad.ly; out[2] = state.pad.rx; out[3] = state.pad.ry;
+}
+namespace conker { bool vita_swap_sticks_now(); } // controls.cpp
+void controls::camera_stick(float* x, float* y) {
+    *x = 0.0f;
+    *y = 0.0f;
+    // Not while the sticks are swapped for aiming (and a little after): the camera stick is the aim's.
+    if (menu::is_open() || conker::vita_swap_sticks_now()) {
+        return;
+    }
+    controls::VitaState s;
+    {
+        std::lock_guard lock{input_mutex};
+        s = state;
+    }
+    const controls::Config& cfg = controls::current();
+    const bool other_is_right = cfg.stick == controls::StickSource::Left;
+    const auto axis = [](uint8_t v) { return std::clamp(((float)v - 128.0f) / 127.0f, -1.0f, 1.0f); };
+    *x = axis(other_is_right ? s.pad.rx : s.pad.lx);
+    *y = axis(other_is_right ? s.pad.ry : s.pad.ly);
+    if (cfg.invert_other_x) *x = -*x;
+    if (cfg.invert_other_y) *y = -*y;
 }
 
 void conker::vita::set_rumble(int, bool) {}
@@ -135,6 +198,7 @@ namespace {
 
     int audio_thread(SceSize, void*) {
         conker_vita_register_thread("audio_out");
+        if (const int c3 = conker_vita_core3_mask()) sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), c3);
         static int16_t block[out_block * 2];
         static int16_t music_block[out_block * 2];
         while (audio_running.load()) {
@@ -219,6 +283,23 @@ void conker::vita::audio_shutdown() {
             *port = -1;
         }
     }
+}
+
+// After the process was stopped (suspended, asleep, another app in front: the VI thread saw the
+// gap and took it out of the game's clock, ultramodern events.cpp): what was queued before is
+// dropped and the pacing clock starts again, so the game refills from nothing instead of the
+// old sound playing on, or the game thinking all of it was played and hurrying.
+extern "C" void conker_vita_resumed(uint64_t gap_us) {
+    {
+        std::lock_guard lock{audio_mutex};
+        ring_read = 0;
+        ring_count = 0;
+        frames_given = 0;
+        clock_start_us = 0;
+        resample_phase = 0.0;
+    }
+    std::fprintf(stderr, "[vita] resumed after %llu ms stopped: game clock held, audio queue dropped\n",
+                 (unsigned long long)(gap_us / 1000));
 }
 
 void conker::vita::set_frequency(uint32_t frequency) {
