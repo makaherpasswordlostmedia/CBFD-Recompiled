@@ -6,7 +6,7 @@
   "type": "recomp",
   "original": { "region": "USA", "sha1": "4cbadd3c4e0729dec46af64ad018050eada4f47a" },
   "project": "Conker's Bad Fur Day for PS Vita (CBFD-Recompiled)",
-  "status": "released",
+  "status": "complete",
   "targets": ["PS Vita"],
   "toolchain": ["N64recomp", "N64ModernRuntime"],
   "approach": "Static recompilation (based on CBFD-Recompiled), a native sceGxm renderer for the N64's display lists and the audio microcode run on the Vita's CPU",
@@ -15,7 +15,6 @@
     { "label": "Releases (vpk)", "url": "https://github.com/HenryKun55/conker-vita/releases" },
     { "label": "Upstream: CBFD-Recompiled", "url": "https://github.com/sciaschi/CBFD-Recompiled" }
   ],
-  "help": ["Renderer performance on real hardware", "Testing multiplayer", "Translation review"],
   "tags": ["vita", "homebrew", "widescreen", "60fps", "translations"],
-  "notes": "Plays start to finish on a real Vita at the game's 30 fps cap, with optional interpolated 60 fps, 16:9, saves, remappable controls and touch, in-game updates, and every text in English, Portuguese (Brazil), Spanish, French, German and Italian. Next: faster rendering on hardware and native rewrites of hot functions with the decomp's help."
+  "notes": "Plays start to finish on a real Vita, at 30 fps or with the game's logic running at a real 60 fps, with 16:9, saves, remappable controls and touch, a free camera on the right stick, in-game updates, and every text in English, Portuguese (Brazil), Spanish, French, German and Italian."
 }
