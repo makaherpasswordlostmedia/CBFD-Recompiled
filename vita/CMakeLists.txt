@@ -107,6 +107,7 @@ add_executable(ConkerVita
     src/button_icons.cpp
     src/button_art.cpp
     src/vita_update.c
+    src/vita_rwlock.c
     src/vita_bootui.c
     "${HOST_DIR}/null_renderer.cpp"
     "${HOST_DIR}/overlays.cpp"
@@ -173,6 +174,14 @@ target_link_libraries(ConkerVita PRIVATE
     m stdc++
 )
 target_link_options(ConkerVita PRIVATE -Wl,--gc-sections)
+# pthread rwlocks without kernel objects (src/vita_rwlock.c): OpenSSL makes one per
+# certificate and, with the rebuilt vitasdk, ran out of them on the console (update check)
+target_link_options(ConkerVita PRIVATE
+    -Wl,--wrap=pthread_rwlock_init -Wl,--wrap=pthread_rwlock_destroy
+    -Wl,--wrap=pthread_rwlock_rdlock -Wl,--wrap=pthread_rwlock_wrlock
+    -Wl,--wrap=pthread_rwlock_tryrdlock -Wl,--wrap=pthread_rwlock_trywrlock
+    -Wl,--wrap=pthread_rwlock_timedrdlock -Wl,--wrap=pthread_rwlock_timedwrlock
+    -Wl,--wrap=pthread_rwlock_unlock)
 
 vita_create_self(eboot.bin ConkerVita UNSAFE)
 
