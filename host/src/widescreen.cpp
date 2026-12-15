@@ -220,6 +220,9 @@ namespace {
     BubbleShift bubble_shifts[8] = {};
     uint32_t bubble_current = 0;   // the bubble func_1516B6BC is drawing, or 0
     float bubble_current_shift = 0.0f;
+    // Drawing its text (func_1516C934): the text's icons (censored swears' symbols, buttons) are
+    // sprites laid out by func_15095B08 too, from the text's pen, which the shift already moved.
+    bool bubble_drawing_text = false;
     float bubble_min_x = 0.0f, bubble_max_x = 0.0f;
     float bubble_left_bound = 0.0f, bubble_right_bound = 0.0f;
 
@@ -245,6 +248,7 @@ namespace {
 extern "C" void conker_bubble_draw_begin(uint8_t* rdram, recomp_context* ctx) {
     bubble_current = (uint32_t)ctx->r5;
     bubble_current_shift = 0.0f;
+    bubble_drawing_text = false;
     bubble_min_x = INFINITY;
     bubble_max_x = -INFINITY;
     const BubbleShift* entry = find_bubble_shift(bubble_current, false);
@@ -258,11 +262,17 @@ extern "C" void conker_bubble_draw_begin(uint8_t* rdram, recomp_context* ctx) {
 extern "C" void conker_bubble_draw_end(uint8_t* rdram, recomp_context* ctx) {
     const uint32_t bubble = bubble_current;
     bubble_current = 0;
+    bubble_drawing_text = false;
     if (bubble == 0 || !(bubble_max_x > bubble_min_x) || !(bubble_right_bound > bubble_left_bound)) {
         return;
     }
     float shift = 0.0f;
-    if (bubble_max_x - bubble_min_x >= bubble_right_bound - bubble_left_bound) {
+    if (bubble_max_x <= bubble_left_bound || bubble_min_x >= bubble_right_bound) {
+        // Wholly outside the view (its speaker off screen, as after a cut): left there, as on the
+        // N64, where nothing of it shows. Moved in, its text came with it and its pieces didn't
+        // (the game had culled them), and the text hung on its own.
+    }
+    else if (bubble_max_x - bubble_min_x >= bubble_right_bound - bubble_left_bound) {
         shift = (bubble_left_bound + bubble_right_bound - bubble_min_x - bubble_max_x) * 0.5f;
     }
     else if (bubble_min_x < bubble_left_bound) {
@@ -278,7 +288,9 @@ extern "C" void conker_bubble_draw_end(uint8_t* rdram, recomp_context* ctx) {
 
 // func_15095B08 just before it stores the layout: the left edge $f20, width $f16; $v0 the camera.
 extern "C" void conker_bubble_layout(uint8_t* rdram, recomp_context* ctx) {
-    if (bubble_current == 0) {
+    // Not the text's icons: moved twice, a censored swear's symbols piled up a word to the side
+    // of their gap (and counted in the bubble's extent).
+    if (bubble_current == 0 || bubble_drawing_text) {
         return;
     }
     const gpr camera = ctx->r2;
@@ -292,7 +304,19 @@ extern "C" void conker_bubble_layout(uint8_t* rdram, recomp_context* ctx) {
         bubble_min_x = std::min(bubble_min_x, left);
         bubble_max_x = std::max(bubble_max_x, left + width);
     }
-    ctx->f20.fl = left + bubble_current_shift;
+    const float shifted = left + bubble_current_shift;
+    ctx->f20.fl = shifted;
+    // The game culled the piece where it was (before this point), so one moved into the view
+    // stayed out of it while the bubble's text, moved too, was drawn. The piece is shown by where
+    // it's drawn: across, inside the view (widened in widescreen); down, the game's own test
+    // ($f22 its top, $f18 its height; $a1 the flag it sets).
+    if (bubble_current_shift != 0.0f || extra > 0.0f) {
+        const float top = ctx->f22.fl, height = ctx->f18.fl;
+        const bool across = read_float(rdram, camera, 0x2C) - extra <= shifted + width &&
+                            shifted < read_float(rdram, camera, 0x30) + extra;
+        const bool down = read_float(rdram, camera, 0x24) <= top + height && top < read_float(rdram, camera, 0x28);
+        MEM_W(0, ctx->r5) = (across && down) ? 1 : 0;
+    }
 }
 
 // func_1516C934 (the bubble's text, $s2 the bubble) at 0x1516C9B0: $f26 is where its lines start
@@ -300,6 +324,7 @@ extern "C" void conker_bubble_layout(uint8_t* rdram, recomp_context* ctx) {
 extern "C" void conker_bubble_text(uint8_t* rdram, recomp_context* ctx) {
     if (bubble_current != 0 && (uint32_t)ctx->r18 == bubble_current) {
         ctx->f26.fl += bubble_current_shift;
+        bubble_drawing_text = true;
     }
 }
 
