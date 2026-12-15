@@ -15,6 +15,8 @@
 #include "controls.hpp"
 #include "vita_platform.hpp"
 
+namespace conker::mouse_camera { bool stick_turns_camera(); } // vita_hooks.cpp: the free camera
+
 namespace conker::vita::controls {
     namespace {
         Config config = defaults();
@@ -193,12 +195,24 @@ namespace conker::vita::controls {
         // C-buttons (which move Conker while he aims).
         VitaState swapped;
         const bool swap = cfg.aim_camera_stick && aiming_now();
+        const bool free_camera_owns = cfg.free_camera && conker::mouse_camera::stick_turns_camera();
         if (swap) {
             swapped = state;
             std::swap(swapped.pad.lx, swapped.pad.rx);
             std::swap(swapped.pad.ly, swapped.pad.ry);
         }
         const VitaState& s = swap ? swapped : state;
+        // The inversions follow the physical stick, not the N64 input it drives: swapped, the
+        // movement stick (on the C-buttons now) keeps the movement's Invert X/Y, not the camera
+        // stick's (with Invert other stick on, the shotgun walk went the wrong way), and the aim
+        // takes only its own Aim invert settings (look_aim.cpp), not the movement's.
+        Config swapped_cfg;
+        if (swap) {
+            swapped_cfg = cfg;
+            swapped_cfg.invert_other_x = cfg.invert_x;
+            swapped_cfg.invert_other_y = cfg.invert_y;
+        }
+        const Config& c = swap ? swapped_cfg : cfg;
         uint16_t b = 0;
         for (int n = 0; n < (int)N64::Count; n++) {
             for (int k = 0; k < bindings_per_input; k++) {
@@ -207,7 +221,16 @@ namespace conker::vita::controls {
                 const bool from_stick_source =
                     (cfg.stick == StickSource::Left && in >= Input::LStickUp && in <= Input::LStickRight) ||
                     (cfg.stick == StickSource::Right && in >= Input::RStickUp && in <= Input::RStickRight);
-                if (!from_stick_source && held(cfg, s, in)) {
+                // The free camera turns the follow camera with the camera stick: its directions press
+                // no C-buttons then (not while aiming: free_camera_owns is false there, and swapped
+                // the stick is the aim's).
+                const bool from_camera_stick =
+                    (cfg.stick == StickSource::Left && in >= Input::RStickUp && in <= Input::RStickRight) ||
+                    (cfg.stick == StickSource::Right && in >= Input::LStickUp && in <= Input::LStickRight);
+                if (!swap && free_camera_owns && from_camera_stick) {
+                    continue;
+                }
+                if (!from_stick_source && held(c, s, in)) {
                     b |= n64_bits[n];
                 }
             }
@@ -226,8 +249,8 @@ namespace conker::vita::controls {
             sx = sx / magnitude * scaled;
             sy = sy / magnitude * scaled;
         }
-        if (cfg.invert_x) sx = -sx;
-        if (cfg.invert_y) sy = -sy;
+        if (!swap && cfg.invert_x) sx = -sx;
+        if (!swap && cfg.invert_y) sy = -sy;
         *buttons = b;
         *x = sx;
         *y = sy;
@@ -288,6 +311,8 @@ namespace conker::vita::controls {
             // Up to 1.x the Frame rate setting was frame interpolation: on there means 60 now.
             else if (!std::strcmp(key, "Interpolation")) old_interpolation = std::atoi(a) != 0;
             else if (!std::strcmp(key, "CameraAvoidWalls")) config.camera_avoid_walls = std::atoi(a) != 0;
+            else if (!std::strcmp(key, "FreeCamera")) config.free_camera = std::atoi(a) != 0;
+            else if (!std::strcmp(key, "AimLockOn")) config.aim_lock_on = std::atoi(a) != 0;
             else if (!std::strcmp(key, "SkipIntro")) config.skip_intro = std::atoi(a) != 0;
             else if (!std::strcmp(key, "InfiniteHealth")) config.cheat_health = std::atoi(a) != 0;
             else if (!std::strcmp(key, "InfiniteLives")) config.cheat_lives = std::atoi(a) != 0;
@@ -315,12 +340,12 @@ namespace conker::vita::controls {
             if (b != Input::None) std::fprintf(f, "%s = %s, %s\n", n64_names[i], input_names[(int)a], input_names[(int)b]);
             else std::fprintf(f, "%s = %s\n", n64_names[i], input_names[(int)a]);
         }
-        std::fprintf(f, "Stick = %s\nDeadzone = %d\nSensitivity = %d\nInvertX = %d\nInvertY = %d\nInvertOtherX = %d\nInvertOtherY = %d\nStickThreshold = %d\nWidescreen = %d\nCutscene4x3 = %d\nCutsceneSkip = %d\nLanguage = %d\nLanguageChosen = %d\nCensored = %d\nFrameRate60 = %d\nSkipIntro = %d\nInfiniteHealth = %d\nInfiniteLives = %d\nMaxCash = %d\nAimInvertX = %d\nAimInvertY = %d\nAimCameraStick = %d\nCameraAvoidWalls = %d\n",
+        std::fprintf(f, "Stick = %s\nDeadzone = %d\nSensitivity = %d\nInvertX = %d\nInvertY = %d\nInvertOtherX = %d\nInvertOtherY = %d\nStickThreshold = %d\nWidescreen = %d\nCutscene4x3 = %d\nCutsceneSkip = %d\nLanguage = %d\nLanguageChosen = %d\nCensored = %d\nFrameRate60 = %d\nSkipIntro = %d\nInfiniteHealth = %d\nInfiniteLives = %d\nMaxCash = %d\nAimInvertX = %d\nAimInvertY = %d\nAimCameraStick = %d\nCameraAvoidWalls = %d\nAimLockOn = %d\nFreeCamera = %d\n",
             config.stick == StickSource::Right ? "Right" : "Left", config.deadzone, config.sensitivity,
             config.invert_x ? 1 : 0, config.invert_y ? 1 : 0, config.invert_other_x ? 1 : 0, config.invert_other_y ? 1 : 0, config.stick_threshold, config.widescreen ? 1 : 0,
             config.cutscene_4x3 ? 1 : 0, config.cutscene_skip, config.language, config.language_chosen ? 1 : 0, config.censored ? 1 : 0, config.native60 ? 1 : 0,
             config.skip_intro ? 1 : 0, config.cheat_health ? 1 : 0, config.cheat_lives ? 1 : 0, config.cheat_cash ? 1 : 0,
-            config.aim_invert_x ? 1 : 0, config.aim_invert_y ? 1 : 0, config.aim_camera_stick ? 1 : 0, config.camera_avoid_walls ? 1 : 0);
+            config.aim_invert_x ? 1 : 0, config.aim_invert_y ? 1 : 0, config.aim_camera_stick ? 1 : 0, config.camera_avoid_walls ? 1 : 0, config.aim_lock_on ? 1 : 0, config.free_camera ? 1 : 0);
         std::fclose(f);
         return true;
     }
@@ -367,5 +392,7 @@ namespace conker {
     bool vita_cheat_cash() { return vita::controls::current().cheat_cash; }
     bool vita_aim_invert_x() { return vita::controls::current().aim_invert_x; }
     bool vita_aim_invert_y() { return vita::controls::current().aim_invert_y; }
+    bool vita_aim_lock_on() { return vita::controls::current().aim_lock_on; }
+    bool vita_swap_sticks_now() { return vita::controls::current().aim_camera_stick && vita::controls::aiming_now(); }
     void vita_note_aiming() { vita::controls::last_aim_us.store(sceKernelGetProcessTimeWide(), std::memory_order_relaxed); }
 }

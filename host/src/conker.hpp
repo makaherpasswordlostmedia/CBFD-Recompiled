@@ -29,6 +29,11 @@ namespace conker {
     // mod_api.cpp: functions the game exports to mods.
     void register_mod_exports();
 
+    // ultra_extras.cpp: the envelope mixer states (physical RDRAM addresses, as the audio list's
+    // envmixer commands name them) of the voices the sequence players (the music) played in the
+    // last audio frame the game built. Up to max of them go to out; returns how many.
+    int music_envmixer_states(uint32_t* out, int max);
+
     // cutscene_aspect.cpp: the Cutscene Aspect Ratio setting, full cutscenes in 4:3.
     namespace cutscene_aspect {
         // Every frame, as the game starts its display list: sets the renderer's aspect ratio for a
@@ -204,6 +209,10 @@ namespace conker {
     bool vita_aim_invert_y();
     // Player 1 aims this game frame (the look mode or the second aiming mode ran).
     void vita_note_aiming();
+    // Aim with the camera stick: on, and player 1 aiming now (the sticks are swapped).
+    bool vita_swap_sticks_now();
+    // Aim lock-on: whether aiming locks on to enemies, as the original (the shotgun's zombies).
+    bool vita_aim_lock_on();
     // The Vita port's Extras (host/src/extras.cpp).
     bool vita_skip_intro();
     bool vita_cheat_health();

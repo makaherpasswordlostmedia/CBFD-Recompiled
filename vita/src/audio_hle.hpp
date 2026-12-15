@@ -1,6 +1,7 @@
 #ifndef __CONKER_AUDIO_HLE_HPP__
 #define __CONKER_AUDIO_HLE_HPP__
 
+#include <cstddef>
 #include <cstdint>
 
 #include "librecomp/rsp.hpp"
@@ -38,6 +39,13 @@ namespace conker::audio_hle {
     };
     const Stats& stats();
     void reset_stats();
+
+    // The music apart from the rest (audio_hle.cpp, "the music, apart"): the sequence players'
+    // voices are left out of the task's output in RDRAM and their mix is kept beside it.
+    // The music's share of an output buffer the game hands over (samples, sample_count
+    // halfwords as they are in RDRAM) goes to out, in the same layout; silence where there's
+    // none. False when none of it had any.
+    bool take_music(const int16_t* samples, size_t sample_count, int16_t* out);
 }
 
 #endif

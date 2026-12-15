@@ -18,7 +18,9 @@
 #include "audio_hle.hpp"
 
 #include <cstdio>
+#include <algorithm>
 #include <cstring>
+#include <mutex>
 #include <vector>
 #ifdef AUDIO_HLE_PROFILE
 #include <chrono>
@@ -32,6 +34,7 @@
 #endif
 
 RspExitReason conker_audio_ucode(uint8_t* rdram, uint32_t ucode_addr);
+namespace conker { int music_envmixer_states(uint32_t* out, int max); }  // host/src/ultra_extras.cpp
 RspExitReason conker_audio_ucode1(uint8_t* rdram, RspContext* ctx);
 
 namespace {
@@ -291,7 +294,9 @@ namespace {
     // The buffers' 16-byte steps are 8 lanes; in DMEM's host order a step's halfword k is
     // lane k ^ 1. The envelope's per-lane state is kept in that order too, so a step is
     // just 8 halfwords in memory.
-    void cmd_envmixer(Task& t, uint32_t w0, uint32_t w1) {
+    void cmd_envmixer(Task& t, uint32_t w0, uint32_t w1, uint8_t* out = dmem) {
+        // out: where the dry/wet buffers are (DMEM, or the music's shadow of them).
+        auto ob = [out](uint32_t a) { return reinterpret_cast<s16a*>(out + a); };
         const uint32_t state = w1 & 0xFFFFFF;
         const bool init = (w0 >> 16) & 1;
         for (int i = 0; i < 8; i++) t.v30[i] = H(0x90 + 2 * i);
@@ -366,15 +371,15 @@ namespace {
             const uint32_t o = 16 * c;
             const int16x8_t in = vld1q_s16(hp(0x500 + o));
             const int16x8_t xl = vqrdmulhq_s16(in, gl), xr = vqrdmulhq_s16(in, gr);
-            mixv(hp(0x9E0 + o), xl, vqrdmulhq_n_s16(vl, p[6]));
-            mixv(hp(0xCC0 + o), xl, vqrdmulhq_n_s16(vl, p[7]));
-            mixv(hp(0xB50 + o), xr, vqrdmulhq_n_s16(vr, p[6]));
-            mixv(hp(0xE30 + o), xr, vqrdmulhq_n_s16(vr, p[7]));
+            mixv(ob(0x9E0 + o), xl, vqrdmulhq_n_s16(vl, p[6]));
+            mixv(ob(0xCC0 + o), xl, vqrdmulhq_n_s16(vl, p[7]));
+            mixv(ob(0xB50 + o), xr, vqrdmulhq_n_s16(vr, p[6]));
+            mixv(ob(0xE30 + o), xr, vqrdmulhq_n_s16(vr, p[7]));
             if (c == 0) {
                 gl = vdupq_n_s16(sign_l);
                 gr = vdupq_n_s16(sign_r);
             }
-            if (c + 1 == nbytes / 16) last_dry_l = vld1q_s16(hp(0x9E0 + o));
+            if (c + 1 == nbytes / 16) last_dry_l = vld1q_s16(ob(0x9E0 + o));
         }
         vst1q_s16(vol_l, vl);
         vst1q_u16(frac_l, fl);
@@ -387,10 +392,10 @@ namespace {
         for (uint32_t c = 0; c < nbytes / 16; c++) {
             const uint32_t o = 16 * c;
             const s16a* in = hp(0x500 + o);
-            s16a* dry_l = hp(0x9E0 + o);
-            s16a* wet_l = hp(0xCC0 + o);
-            s16a* dry_r = hp(0xB50 + o);
-            s16a* wet_r = hp(0xE30 + o);
+            s16a* dry_l = ob(0x9E0 + o);
+            s16a* wet_l = ob(0xCC0 + o);
+            s16a* dry_r = ob(0xB50 + o);
+            s16a* wet_r = ob(0xE30 + o);
             for (int k = 0; k < 8; k++) {
                 if (c > 0 || !init) {
                     uint32_t f = (uint32_t)frac_l[k] + (uint16_t)p[2];
@@ -792,6 +797,183 @@ namespace {
     }
 }
 
+// ---------------------------------------------------------------- the music, apart
+//
+// The music (the sequence players' voices: conker::music_envmixer_states) is mixed into a
+// shadow of DMEM instead of DMEM itself, so the task's output in RDRAM is the sound effects
+// and speech alone, and the music comes out of the shadow beside it (take_music), for its own
+// audio port: the kind the system silences while the Music app plays.
+//
+// Every voice is mixed by an envmixer command into the dry and wet buffers (0x9E0, 0xB50,
+// 0xCC0, 0xE30: the mix region, up to the state buffer at 0xFA0), and from there on what's
+// done to them is linear: the buffers cleared, the wet (Conker's surround channel) mixed into
+// the dry, a bus's biquad filter, the interleave to 0x500 and the save to the output buffer.
+// The shadow goes through the same, a music voice's envmixer writing into it, the filter with a
+// state of its own. Anything else that writes DMEM below the mix region (decoding, resampling,
+// loads) puts data there that isn't music, so the shadow's copy of that part is cleared.
+// Sums of saturated values aside, the two outputs add up to the one the game would have made.
+namespace {
+    bool split_allowed = true;   // off while conker_audio_hle_check compares with the microcode
+    bool split_task = false;     // this task has music voices
+    bool shadow_live = false;    // the shadow may hold something (else it's all zero)
+    bool shadow_low_dirty = false;  // ... below the mix region
+    constexpr uint32_t mix_begin = 0x9E0, mix_end = 0xFA0;
+    constexpr int max_music_states = 64;
+    uint32_t task_music_states[max_music_states];
+    int task_music_count = 0;
+    alignas(16) uint8_t sdmem[0x1000];
+
+    inline s16a& SH(uint32_t a) { return *reinterpret_cast<s16a*>(sdmem + ((a & 0xFFF) ^ 2)); }
+
+    bool is_music_state(uint32_t state) {
+        for (int i = 0; i < task_music_count; i++) {
+            if (task_music_states[i] == state) return true;
+        }
+        return false;
+    }
+
+    void shadow_clear_low() {
+        if (shadow_low_dirty) {
+            std::memset(sdmem, 0, mix_begin);
+            shadow_low_dirty = false;
+        }
+    }
+    void shadow_wrote(uint32_t a, uint32_t len) {
+        if ((a & 0xFFF) < mix_begin || (a & 0xFFF) + len > 0x1000) shadow_low_dirty = true;
+    }
+    void shadow_clear(uint32_t a, uint32_t len) {
+        for (uint32_t i = 0; i < len; i++) sdmem[(a + i) & 0xFFF] = 0;
+    }
+
+    // The music's share of the output buffers, by where in RDRAM each save put it.
+    struct MusicChunk {
+        const uint8_t* dst = nullptr;  // host address of the RDRAM bytes
+        uint32_t len = 0;
+        alignas(16) uint8_t bytes[0x400];
+    };
+    constexpr int music_chunk_count = 64;
+    MusicChunk music_chunks[music_chunk_count];
+    int music_chunk_next = 0;
+    std::mutex music_chunk_mutex;
+
+    void shadow_save(uint8_t* rdram, uint32_t dmem_addr, uint32_t dram_addr, uint32_t len) {
+        dmem_addr &= 0xFFF;
+        if ((dmem_addr & 3) != 0 || len > sizeof(MusicChunk::bytes) || dmem_addr + len > 0x1000) return;
+        bool any = false;
+        for (uint32_t i = 0; i < len && !any; i += 4) any = *reinterpret_cast<u32a*>(sdmem + dmem_addr + i) != 0;
+        if (!any) return;
+        std::lock_guard lock{music_chunk_mutex};
+        MusicChunk& c = music_chunks[music_chunk_next];
+        music_chunk_next = (music_chunk_next + 1) % music_chunk_count;
+        c.dst = rdram + (dram_addr & 0xFFFFF8);
+        c.len = len & ~3u;
+        std::memcpy(c.bytes, sdmem + dmem_addr, c.len);
+    }
+
+    void shadow_gain(uint32_t w0, uint32_t w1) {
+        uint32_t at = w0 + 0x500;
+        const int16_t a = (int16_t)w1;
+        const uint16_t b = (uint16_t)(w1 >> 16);
+        for (uint32_t n = 0; n < nbytes; n += 2, at += 2) {
+            const int16_t x = clamp16((int32_t)SH(at) * a);
+            SH(at) = (int16_t)(((int32_t)x * b) >> 16);
+        }
+        shadow_wrote(w0 + 0x500, nbytes);
+    }
+
+    void shadow_dmemmove(uint32_t w0, uint32_t w1) {
+        int32_t n = w1 & 0xFFFF;
+        uint32_t src = w0 + 0x500;
+        uint32_t dst = (w1 >> 16) + 0x500;
+        const uint32_t len = n <= 16 ? 16 : ((uint32_t)n + 15) & ~15u;
+        uint8_t tmp[0x1000];
+        for (uint32_t i = 0; i < len && i < 0x1000; i++) tmp[i] = sdmem[(src + i) & 0xFFF];
+        for (uint32_t i = 0; i < len && i < 0x1000; i++) sdmem[(dst + i) & 0xFFF] = tmp[i];
+        shadow_wrote(dst, len);
+    }
+
+    void shadow_mixer(uint32_t w0, uint32_t w1) {
+        const int16_t gain = (int16_t)w0;
+        const uint32_t o = (w1 + 0x500) & 0xFFF;
+        const uint32_t in = ((w1 >> 16) + 0x500) & 0xFFF;
+        for (uint32_t k = 0; k < nbytes; k += 2) SH(o + k) = mix(SH(o + k), SH(in + k), gain);
+        shadow_wrote(o, nbytes);
+    }
+
+    void shadow_interleave() {
+        for (uint32_t n = 0; n < nbytes; n += 16) {
+            int16_t l[8], r[8];
+            for (int i = 0; i < 8; i++) {
+                l[i] = SH(0x9E0 + n + 2 * i);
+                r[i] = SH(0xB50 + n + 2 * i);
+            }
+            for (int i = 0; i < 8; i++) {
+                SH(0x500 + 2 * n + 4 * i) = l[i];
+                SH(0x500 + 2 * n + 4 * i + 2) = r[i];
+            }
+        }
+        shadow_low_dirty = true;
+    }
+
+    // cmd_biquad's filter on the shadow, with a state of its own for each of the game's.
+    struct ShadowBiquad { uint32_t addr; int16_t st[4]; };
+    ShadowBiquad shadow_biquads[8];
+    int shadow_biquad_count = 0;
+
+    void shadow_biquad(uint32_t w0, uint32_t w1) {
+        const uint32_t base = (w0 + 0x500) & 0xFFF;
+        const bool init = (w0 >> 16) & 1;
+        const uint32_t s2 = ((uint32_t)(uint16_t)H(0x402) << 16) | (uint16_t)H(0x404);
+        const int16_t t00 = H(0x400), t02 = H(0x402), t10 = H(0x410), t12 = H(0x412);
+        if (s2 == 0) return;  // the microcode leaves the buffer as it is
+        ShadowBiquad* b = nullptr;
+        for (int i = 0; i < shadow_biquad_count; i++) {
+            if (shadow_biquads[i].addr == w1) b = &shadow_biquads[i];
+        }
+        if (b == nullptr) {
+            b = &shadow_biquads[shadow_biquad_count < 8 ? shadow_biquad_count++ : 7];
+            *b = ShadowBiquad{w1, {0, 0, 0, 0}};
+        }
+        if (init) std::memset(b->st, 0, sizeof(b->st));
+        int16_t x2 = b->st[0], x1 = b->st[1], y2 = b->st[2], y1 = b->st[3];
+        for (uint32_t n = 0; n < nbytes; n += 2) {
+            const int16_t x = SH(base + n);
+            const int16_t f = add_sat(add_sat(mulf(t00, x), mulf(t02, x1)), mulf(t00, x2));
+            const int16_t a = add_sat(add_sat(mulf(t12, y2), mulf(t12, y2)), f);
+            const int16_t y = add_sat(a, add_sat(mulf(t10, y1), mulf(t10, y1)));
+            x2 = x1;
+            x1 = x;
+            y2 = y1;
+            y1 = y;
+            SH(base + n) = y;
+        }
+        b->st[0] = x2;
+        b->st[1] = x1;
+        b->st[2] = y2;
+        b->st[3] = y1;
+        shadow_wrote(base, nbytes);
+    }
+}
+
+namespace conker::audio_hle {
+    bool take_music(const int16_t* samples, size_t sample_count, int16_t* out) {
+        const uint8_t* begin = reinterpret_cast<const uint8_t*>(samples);
+        const uint8_t* end = begin + sample_count * sizeof(int16_t);
+        uint8_t* o = reinterpret_cast<uint8_t*>(out);
+        std::memset(o, 0, end - begin);
+        bool any = false;
+        std::lock_guard lock{music_chunk_mutex};
+        for (MusicChunk& c : music_chunks) {
+            if (c.dst == nullptr || c.dst < begin || c.dst >= end) continue;
+            const size_t n = std::min<size_t>(c.len, end - c.dst);
+            std::memcpy(o + (c.dst - begin), c.bytes, n);
+            c.dst = nullptr;
+            any = true;
+        }
+        return any;
+    }
+}
+
 namespace {
     // Whether [a, a + len) and [b, b + n) (DMEM addresses, wrapping) overlap.
     bool overlaps(uint32_t a, uint32_t len, uint32_t b, uint32_t n) {
@@ -916,7 +1098,9 @@ RspExitReason conker_audio_hle_check(uint8_t* rdram, uint32_t ucode_addr) {
     undo_log.clear();
     undo_bytes.clear();
     logging = true;
+    split_allowed = false;
     const RspExitReason r_hle = conker_audio_hle(rdram, ucode_addr);
+    split_allowed = true;
     logging = false;
     std::memcpy(dmem_hle, dmem, 0x1000);
     // What the HLE wrote, then RDRAM back as it was.
@@ -971,6 +1155,19 @@ RspExitReason conker_audio_hle(uint8_t* rdram, uint32_t ucode_addr) {
     W(0xFF8) = W(0xFD8);
     load_list(t);
 
+    // The music apart (see "the music, apart"): which envmixer states are the music's.
+    task_music_count = split_allowed ? conker::music_envmixer_states(task_music_states, max_music_states) : 0;
+    split_task = task_music_count > 0;
+    struct ShadowDone {
+        ~ShadowDone() {
+            if (shadow_live) {
+                std::memset(sdmem, 0, sizeof(sdmem));
+                shadow_live = false;
+                shadow_low_dirty = false;
+            }
+        }
+    } shadow_done;
+
     for (;;) {
         const uint32_t w0 = W(t.sp), w1 = W(t.sp + 4);
         t.gp += 8;
@@ -980,6 +1177,45 @@ RspExitReason conker_audio_hle(uint8_t* rdram, uint32_t ucode_addr) {
 #ifdef AUDIO_HLE_PROFILE
         const auto prof_start = std::chrono::steady_clock::now();
 #endif
+        if (shadow_live) {
+            switch (cmd) {
+                case 0x0: shadow_gain(w0, w1); break;
+                case 0x2: {
+                    const int32_t n = w1 & 0xFFFF;
+                    shadow_clear(w0 + 0x500, n <= 16 ? 16 : ((uint32_t)n + 15) & ~15u);
+                    break;
+                }
+                case 0x4: {
+                    shadow_clear_low();
+                    const uint32_t len = (w0 >> 12) & 0xFFF;
+                    shadow_clear(w0 + 0x500, len);
+                    break;
+                }
+                case 0x1: case 0x5: case 0x7: case 0xB: shadow_clear_low(); break;
+                case 0x6: {
+                    const uint32_t len = (w0 >> 12) & 0xFFF;
+                    if (len != 0) shadow_save(rdram, w0 + 0x500, w1 & 0xFFFFFF, len);
+                    if (((w0 + 0x500) & 0xFFF) < mix_begin) shadow_clear_low();
+                    break;
+                }
+                case 0xA: shadow_dmemmove(w0, w1); break;
+                case 0xC: shadow_mixer(w0, w1); break;
+                case 0xD: shadow_interleave(); break;
+                case 0xE: {
+                    const uint32_t base = (w0 + 0x500) & 0xFFF;
+                    if (W(0x400) != 0 && base >= mix_begin && base + nbytes <= mix_end) shadow_biquad(w0, w1);
+                    else shadow_clear_low();
+                    break;
+                }
+                default: break;
+            }
+        }
+        if (cmd == 0x3 && split_task && is_music_state(w1 & 0xFFFFFF)) {
+            shadow_clear_low();
+            shadow_live = true;
+            cmd_envmixer(t, w0, w1, sdmem);
+            goto next_cmd;
+        }
         switch (cmd) {
             case 0x0: cmd_gain(w0, w1); t.fp -= 8; break;
             case 0x1: cmd_adpcm(t, w0, w1); break;
@@ -1011,7 +1247,7 @@ RspExitReason conker_audio_hle(uint8_t* rdram, uint32_t ucode_addr) {
 #ifdef AUDIO_HLE_PROFILE
         hle_stats.command_ns[cmd & 0xF] += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - prof_start).count();
 #endif
-        // next_cmd
+    next_cmd:
         t.fp -= 8;
         if (t.fp > 0) {
             t.sp += 8;

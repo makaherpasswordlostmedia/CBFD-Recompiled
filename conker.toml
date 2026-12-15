@@ -178,6 +178,20 @@ func = "func_10008F24"
 before_vram = 0x10008F24
 text = "{ extern void conker_song_stopped(uint8_t*, recomp_context*); conker_song_stopped(rdram, ctx); }"
 
+# Which voices play the music (host/src/ultra_extras.cpp), for the Vita's split of the music from
+# the sound effects and speech: the virtual voice a sequence player starts (__n_CSPHandleMIDIMsg,
+# at its jal n_alSynAllocVoice, $a0 loaded), and once n_alAudioFrame has built the frame's list
+# (at its jal _n_collectPVoices), the physical voices playing those.
+[[patches.hook]]
+func = "__n_CSPHandleMIDIMsg"
+before_vram = 0x100143F0
+text = "{ extern void conker_music_voice_alloc(uint8_t*, recomp_context*); conker_music_voice_alloc(rdram, ctx); }"
+
+[[patches.hook]]
+func = "n_alAudioFrame"
+before_vram = 0x100196B8
+text = "{ extern void conker_music_voices_frame(uint8_t*, recomp_context*); conker_music_voices_frame(rdram, ctx); }"
+
 # func_1000480C: Rare's PIO copy from cartridge ROM (used by the ROM loader
 # func_10004514). It polls PI_STATUS, then reads the cartridge word by word
 # through (osRomBase | addr | 0xA0000000).
@@ -515,6 +529,33 @@ text = "{ extern void conker_look_targets(uint8_t*, recomp_context*); conker_loo
 func = "func_15120158"
 before_vram = 0x15120E8C
 text = "{ extern void conker_look_currents(uint8_t*, recomp_context*); conker_look_currents(rdram, ctx); }"
+
+# The shotgun (host/src/look_aim.cpp, upstream's issue #84 for the Vita's settings). With Aim with the
+# camera stick, R alone shows the laser sight as R and Z do: after R alone's movement in Conker's state
+# 0x3B (func_15063E84 returned, $s0 Conker), and its walk (func_15064B94 picked 0x224 in $v1) as R and
+# Z's 0x31B. Aim lock-on: func_15063A38 turns the aim toward an enemy with func_150639BC while +0x84 of
+# $a0's +0x31C is set ($t1, tested at 0x15063A80); with the setting Off the flag reads as clear.
+[[patches.hook]]
+func = "func_15065A5C"
+before_vram = 0x15069028
+text = "{ extern void conker_shotgun_laser(uint8_t*, recomp_context*); conker_shotgun_laser(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_15064B94"
+before_vram = 0x150651FC
+text = "{ extern void conker_shotgun_laser_walk(uint8_t*, recomp_context*); conker_shotgun_laser_walk(rdram, ctx); }"
+
+[[patches.hook]]
+func = "func_15063A38"
+before_vram = 0x15063A80
+text = "{ extern void conker_aim_lock_on(uint8_t*, recomp_context*); conker_aim_lock_on(rdram, ctx); }"
+
+# And the view looks the way the aim does: func_1512C490 (in func_151284C4) has copied the look-at
+# point and the eye into the view's (+0x2E0, +0x2EC; $s0 the camera).
+[[patches.hook]]
+func = "func_1512C490"
+before_vram = 0x1512C640
+text = "{ extern void conker_look_view(uint8_t*, recomp_context*); conker_look_view(rdram, ctx); }"
 
 # The second aiming mode (func_15126378: aiming that doesn't go through the look mode, e.g. the
 # sniper scope, the magnum and throwables) reads the stick itself, into its own yaw and pitch ($t0 + 0x174 and

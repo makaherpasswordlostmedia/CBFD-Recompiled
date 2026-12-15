@@ -20,6 +20,8 @@ namespace conker::vita::bench {
     uint32_t scripted_vita_buttons();
     // The left stick the script tilts now ("<time>:~<x>/<y>/<seconds>", 0..255, 128 centred).
     bool scripted_stick(uint8_t* lx, uint8_t* ly);
+    // The right stick ("<time>:^<x>/<y>/<seconds>"); Vita buttons held longer: "@<buttons>/<seconds>".
+    bool scripted_right_stick(uint8_t* rx, uint8_t* ry);
     // From the gfx thread: a display list took this long to render.
     void on_display_list(uint32_t render_us, uint32_t tris);
     // From the gfx thread: a frame went to the screen.

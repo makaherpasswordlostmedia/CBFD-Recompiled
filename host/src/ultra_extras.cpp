@@ -1,9 +1,11 @@
 // libultra functions the recompiled code calls that neither N64Recomp's output
 // nor N64ModernRuntime provides.
 
+#include <algorithm>
 #include <chrono>
 #include <csetjmp>
 #include <cstdio>
+#include <mutex>
 
 #include "recomp.h"
 #include "librecomp/addresses.hpp"
@@ -102,6 +104,74 @@ extern "C" void conker_song_state(uint8_t* rdram, recomp_context* ctx) {
         return;
     }
     ctx->r2 = 1; // AL_PLAYING
+}
+
+// Which voices play the music, for the Vita's split of the music from the rest (its sound goes out
+// through two ports, the music's one the kind the system silences while the Music app plays).
+// The music is the sequence players' (n_alCSP*: three of them, D_8003C900), the sound effects the
+// sound player's and the speech MP3. conker.toml calls these:
+// - conker_music_voice_alloc in __n_CSPHandleMIDIMsg, just before it has n_alSynAllocVoice give a
+//   physical voice to one of its virtual voices ($a0, an N_ALVoice of the player's pool): that
+//   virtual voice plays music, now and whenever it plays again (the pools are the players' own);
+// - conker_music_voices_frame in n_alAudioFrame, once the frame's audio list is built, before
+//   _n_collectPVoices frees the voices that ended in it: the physical voices playing (the
+//   synthesizer's pAllocList, +0xC, and pLameList, +0x14, the ones ending), each N_PVoice's
+//   virtual voice at +0x10 (Rare's N_PVoice has a second list link at +0x8, where the
+//   decompilation's header has the virtual voice) and its envelope mixer's state at +0x5C.
+namespace {
+    constexpr uint32_t n_syn_ptr = 0x8002BA44; // D_8002BA44: the synthesizer (N_ALSynth)
+    constexpr int max_music_voices = 256;
+    constexpr int max_states = 64;
+    uint32_t music_voices[max_music_voices]; // N_ALVoice addresses, sorted
+    int music_voice_count = 0;
+    std::mutex music_states_mutex;
+    uint32_t music_states[max_states];
+    int music_state_count = 0;
+
+    bool is_music_voice(uint32_t voice) {
+        const uint32_t* end = music_voices + music_voice_count;
+        const uint32_t* it = std::lower_bound((const uint32_t*)music_voices, end, voice);
+        return it != end && *it == voice;
+    }
+}
+
+extern "C" void conker_music_voice_alloc(uint8_t* rdram, recomp_context* ctx) {
+    const uint32_t voice = (uint32_t)ctx->r4;
+    if (voice == 0 || is_music_voice(voice) || music_voice_count >= max_music_voices) {
+        return;
+    }
+    uint32_t* end = music_voices + music_voice_count;
+    uint32_t* it = std::lower_bound(music_voices, end, voice);
+    std::move_backward(it, end, end + 1);
+    *it = voice;
+    music_voice_count++;
+}
+
+extern "C" void conker_music_voices_frame(uint8_t* rdram, recomp_context* ctx) {
+    uint32_t states[max_states];
+    int count = 0;
+    const gpr syn = MEM_W(0, (gpr)(int32_t)n_syn_ptr);
+    if (syn != 0 && music_voice_count > 0) {
+        for (int32_t list : { 0xC, 0x14 }) {
+            gpr pvoice = MEM_W(list, syn);
+            for (int guard = 0; pvoice != 0 && guard < 256 && count < max_states; guard++) {
+                if (is_music_voice((uint32_t)MEM_W(0x10, pvoice))) {
+                    states[count++] = (uint32_t)MEM_W(0x5C, pvoice) & 0xFFFFFF;
+                }
+                pvoice = MEM_W(0, pvoice);
+            }
+        }
+    }
+    std::lock_guard lock{music_states_mutex};
+    std::copy(states, states + count, music_states);
+    music_state_count = count;
+}
+
+int conker::music_envmixer_states(uint32_t* out, int max) {
+    std::lock_guard lock{music_states_mutex};
+    const int n = std::min(max, music_state_count);
+    std::copy(music_states, music_states + n, out);
+    return n;
 }
 
 // Reads a word through a KSEG1 (uncached) address, for game code that reads
