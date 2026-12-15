@@ -351,26 +351,26 @@ static void launch_failed(void)
 /* What's new, told once (ux0:data/conker/notices.txt keeps the ones seen: the game's data
  * folder, which installing a vpk or an update leaves alone), in the Vita's language. Latin-1. */
 #define NOTICES_PATH "ux0:data/conker/notices.txt"
-#define NOTICE_ID "v1.3.0"
+#define NOTICE_ID "v1.4.0"
 /* English, Portuguese, Spanish, French, German, Italian. */
 static const char *const notice_text[6][3] = {
-    { "New: real 60 fps",
-      "Picture > Frame rate 60 runs the game itself at 60 fps (where a scene is too heavy it drops toward 30). Also new: Sticks and aiming > Camera keeps the camera out of walls, and the B pads on the ground show the Vita button you bound to B.",
+    { "New: free camera",
+      "Sticks and aiming > Free camera: the right stick turns the camera around Conker. Also: the shotgun's controls fixed, Aim lock-on can be turned off, the Music app mutes only the game's music, the game resumes cleanly after sleep, speech bubbles fixed, and the 4th CPU core used when available.",
       "Press any button to continue." },
-    { "Novidade: 60 fps de verdade",
-      "Picture > Frame rate 60 roda o pr\363prio jogo a 60 fps (onde a cena \351 pesada demais, cai em dire\347\343o a 30). Tamb\351m novo: Sticks and aiming > Camera tira a c\342mera de dentro das paredes, e as plataformas B no ch\343o mostram o bot\343o do Vita que voc\352 ligou ao B.",
+    { "Novidade: c\342mera livre",
+      "Sticks and aiming > Free camera: o anal\363gico direito gira a c\342mera em volta do Conker. Tamb\351m: controles da espingarda corrigidos, Aim lock-on pode ser desligado, o app M\372sica silencia s\363 a m\372sica do jogo, o jogo volta certinho depois de suspender, bal\365es de fala corrigidos e o 4\272 n\372cleo usado quando dispon\355vel.",
       "Aperte qualquer bot\343o para continuar." },
-    { "Novedad: 60 fps de verdad",
-      "Picture > Frame rate 60 hace que el propio juego vaya a 60 fps (donde la escena es demasiado pesada baja hacia 30). Tambi\351n nuevo: Sticks and aiming > Camera saca la c\341mara de las paredes, y las plataformas B del suelo muestran el bot\363n de la Vita asignado a B.",
+    { "Novedad: c\341mara libre",
+      "Sticks and aiming > Free camera: el stick derecho gira la c\341mara alrededor de Conker. Adem\341s: controles de la escopeta corregidos, Aim lock-on se puede desactivar, la app M\372sica silencia solo la m\372sica del juego, el juego vuelve bien tras suspender, globos de texto corregidos y el 4\272 n\372cleo usado si est\341 disponible.",
       "Pulsa cualquier bot\363n para continuar." },
-    { "Nouveau : du vrai 60 fps",
-      "Picture > Frame rate 60 fait tourner le jeu lui-m\352me \340 60 fps (quand une sc\350ne est trop lourde, il descend vers 30). Aussi : Sticks and aiming > Camera garde la cam\351ra hors des murs, et les dalles B au sol montrent le bouton de la Vita associ\351 \340 B.",
+    { "Nouveau : cam\351ra libre",
+      "Sticks and aiming > Free camera : le stick droit fait tourner la cam\351ra autour de Conker. Aussi : commandes du fusil corrig\351es, Aim lock-on d\351sactivable, l'app Musique ne coupe que la musique du jeu, le jeu reprend proprement apr\350s la veille, bulles de dialogue corrig\351es et 4e coeur utilis\351 si disponible.",
       "Appuie sur un bouton pour continuer." },
-    { "Neu: echte 60 fps",
-      "Picture > Frame rate 60 l\344sst das Spiel selbst mit 60 fps laufen (wo eine Szene zu schwer ist, sinkt es Richtung 30). Au\337erdem: Sticks and aiming > Camera h\344lt die Kamera aus W\344nden heraus, und die B-Platten am Boden zeigen die Vita-Taste, die auf B liegt.",
+    { "Neu: freie Kamera",
+      "Sticks and aiming > Free camera: Der rechte Stick dreht die Kamera um Conker. Au\337erdem: Schrotflinten-Steuerung korrigiert, Aim lock-on abschaltbar, die Musik-App stummt nur die Spielmusik, das Spiel l\344uft nach dem Standby sauber weiter, Sprechblasen korrigiert und der 4. Kern genutzt, wenn verf\374gbar.",
       "Beliebige Taste dr\374cken, um fortzufahren." },
-    { "Novit\340: 60 fps veri",
-      "Picture > Frame rate 60 fa girare il gioco stesso a 60 fps (dove una scena \350 troppo pesante scende verso 30). Inoltre: Sticks and aiming > Camera tiene la telecamera fuori dai muri, e le piastre B a terra mostrano il tasto della Vita assegnato a B.",
+    { "Novit\340: telecamera libera",
+      "Sticks and aiming > Free camera: la levetta destra ruota la telecamera attorno a Conker. Inoltre: comandi del fucile corretti, Aim lock-on disattivabile, l'app Musica silenzia solo la musica del gioco, il gioco riprende bene dopo lo standby, fumetti corretti e 4\272 core usato se disponibile.",
       "Premi un tasto qualsiasi per continuare." }
 };
 
