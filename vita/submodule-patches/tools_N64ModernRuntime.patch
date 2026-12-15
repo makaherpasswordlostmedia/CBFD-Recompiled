@@ -1114,7 +1114,7 @@ index d60c4ec..794b570 100644
          using WindowHandle = SDL_Window*;
  #elif defined(__APPLE__)
 diff --git a/ultramodern/include/ultramodern/ultramodern.hpp b/ultramodern/include/ultramodern/ultramodern.hpp
-index 46aea61..09280b2 100644
+index 46aea61..3d73659 100644
 --- a/ultramodern/include/ultramodern/ultramodern.hpp
 +++ b/ultramodern/include/ultramodern/ultramodern.hpp
 @@ -23,7 +23,13 @@
@@ -1141,7 +1141,18 @@ index 46aea61..09280b2 100644
  void set_entrypoint_thread();
  bool is_entrypoint_thread();
  bool is_game_thread();
-@@ -144,6 +153,9 @@ struct gfx_callbacks_t {
+@@ -106,6 +115,10 @@ uint32_t get_speed_multiplier();
+ // Time
+ std::chrono::high_resolution_clock::time_point get_start();
+ std::chrono::high_resolution_clock::duration time_since_start();
++// Takes a stretch the process was stopped for out of the game's clock (timer.cpp).
++void skip_time(std::chrono::nanoseconds gap);
++// Called on the VI thread after such a stretch (threads.cpp: the platform's hook).
++void on_resumed(std::chrono::nanoseconds gap);
+ void measure_input_latency();
+ void sleep_milliseconds(uint32_t millis);
+ void sleep_until(const std::chrono::high_resolution_clock::time_point& time_point);
+@@ -144,6 +157,9 @@ struct gfx_callbacks_t {
  };
  
  bool is_game_started();
@@ -1151,7 +1162,7 @@ index 46aea61..09280b2 100644
  void quit();
  void join_event_threads();
  void join_thread_cleaner_thread();
-@@ -174,7 +186,11 @@ void set_callbacks(
+@@ -174,7 +190,11 @@ void set_callbacks(
  
  #define MIN(a, b) ((a) < (b) ? (a) : (b))
  
@@ -1191,7 +1202,7 @@ index 8ca779e..1e250b8 100644
  #else
      std::quick_exit(exit_status);
 diff --git a/ultramodern/src/events.cpp b/ultramodern/src/events.cpp
-index 17d7a47..eb1d009 100644
+index 17d7a47..10c895f 100644
 --- a/ultramodern/src/events.cpp
 +++ b/ultramodern/src/events.cpp
 @@ -6,6 +6,7 @@
@@ -1282,7 +1293,26 @@ index 17d7a47..eb1d009 100644
  void vi_thread_func() {
      ultramodern::set_native_thread_name("VI Thread");
      // This thread should be prioritized over every other thread in the application, as it's what allows
-@@ -247,6 +307,7 @@ void vi_thread_func() {
+@@ -210,6 +270,18 @@ void vi_thread_func() {
+             next = std::chrono::high_resolution_clock::now();
+         }
+         ultramodern::sleep_until(next);
++        {
++            // This thread runs above every other one, so waking far past its VI means the whole
++            // process was stopped (suspended, asleep, another app in front, a screenshot): that
++            // time is taken out of the game's clock, so the game resumes where it was instead of
++            // seeing every VI it missed at once (the 60 fps mode would leap ahead by them).
++            const auto late = std::chrono::high_resolution_clock::now() - next;
++            if (late > 250ms) {
++                const auto gap = std::chrono::duration_cast<std::chrono::nanoseconds>(late);
++                ultramodern::skip_time(gap);
++                ultramodern::on_resumed(gap);
++            }
++        }
+         auto time_now = ultramodern::time_since_start();
+         // Calculate how many VIs have passed
+         uint64_t new_total_vis = (time_now * (60 * ultramodern::get_speed_multiplier()) / 1000ms) + 1;
+@@ -247,6 +319,7 @@ void vi_thread_func() {
                      ultramodern::enqueue_external_message_src(cur_state->mq, cur_state->msg, false, ultramodern::EventMessageSource::Vi);
                  }
                  remaining_retraces = cur_state->retrace_count;
@@ -1290,7 +1320,7 @@ index 17d7a47..eb1d009 100644
              }
              if (events_context.ai.mq != NULLPTR) {
                  // Send a message to the VI queue, and do not set it to be requeued if the queue was full for the same reason as the VI message above.
-@@ -260,18 +321,42 @@ void vi_thread_func() {
+@@ -260,18 +333,42 @@ void vi_thread_func() {
      }
  }
  
@@ -1333,7 +1363,7 @@ index 17d7a47..eb1d009 100644
  void task_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_ready) {
      ultramodern::set_native_thread_name("SP Task Thread");
      ultramodern::set_native_thread_priority(ultramodern::ThreadPriority::Normal);
-@@ -288,6 +373,28 @@ void task_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_r
+@@ -288,6 +385,28 @@ void task_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_r
              return;
          }
  
@@ -1362,7 +1392,7 @@ index 17d7a47..eb1d009 100644
          if (!ultramodern::rsp::run_task(PASS_RDRAM task)) {
              fprintf(stderr, "Failed to execute task type: %" PRIu32 "\n", task->t.type);
              ULTRAMODERN_QUICK_EXIT();
-@@ -295,6 +402,7 @@ void task_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_r
+@@ -295,6 +414,7 @@ void task_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_r
  
          // Tell the game that the RSP has completed
          sp_complete();
@@ -1370,7 +1400,7 @@ index 17d7a47..eb1d009 100644
      }
  }
  
-@@ -355,6 +463,10 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+@@ -355,6 +475,10 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
  
      ultramodern::rsp::init();
  
@@ -1381,7 +1411,7 @@ index 17d7a47..eb1d009 100644
      // Notify the caller thread that this thread is ready.
      thread_ready->signal();
  
-@@ -362,22 +474,68 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+@@ -362,22 +486,68 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
          // Try to pull an action from the queue
          Action action;
          if (events_context.action_queue.wait_dequeue_timed(action, 1ms)) {
@@ -1451,7 +1481,7 @@ index 17d7a47..eb1d009 100644
                  dp_complete();
                  // TODO hook the parsed event up to the actual parsing point when a callback is added to RT64.
                  ultramodern::extensions::on_displaylist_parsed(displaylist);
-@@ -385,6 +543,9 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+@@ -385,6 +555,9 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
                  // printf("Renderer ProcessDList time: %d us\n", static_cast<u32>(std::chrono::duration_cast<std::chrono::microseconds>(renderer_end - renderer_start).count()));
              }
              else if (const auto* screen_update_action = std::get_if<ScreenUpdateAction>(&action)) {
@@ -1461,7 +1491,7 @@ index 17d7a47..eb1d009 100644
                  events_context.vi.update_screen_regs = screen_update_action->regs;
                  renderer_context->update_screen();
                  display_refresh_rate = renderer_context->get_display_framerate();
-@@ -393,6 +554,9 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+@@ -393,6 +566,9 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
              else if (const auto* config_action = std::get_if<UpdateConfigAction>(&action)) {
                  (void)config_action;
                  auto new_config = ultramodern::renderer::get_graphics_config();
@@ -1471,7 +1501,7 @@ index 17d7a47..eb1d009 100644
                  if (renderer_context->update_config(old_config, new_config)) {
                      old_config = new_config;
                  }
-@@ -404,6 +568,12 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+@@ -404,6 +580,12 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
      }
  
      graphics_shutdown_ready.wait();
@@ -1484,7 +1514,7 @@ index 17d7a47..eb1d009 100644
      renderer_context->shutdown();
  }
  
-@@ -567,10 +737,43 @@ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
+@@ -567,10 +749,43 @@ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
  
      // Send gfx tasks to the graphics action queue
      if (task->t.type == M_GFXTASK) {
@@ -1662,10 +1692,10 @@ index 9944a02..3bf5fdc 100644
      }
  
 diff --git a/ultramodern/src/threads.cpp b/ultramodern/src/threads.cpp
-index 6e3ed18..83d5876 100644
+index 6e3ed18..216632b 100644
 --- a/ultramodern/src/threads.cpp
 +++ b/ultramodern/src/threads.cpp
-@@ -137,6 +137,40 @@ void ultramodern::set_native_thread_priority(ThreadPriority pri) {
+@@ -137,6 +137,43 @@ void ultramodern::set_native_thread_priority(ThreadPriority pri) {
      //         break;
      // }
  }
@@ -1677,6 +1707,7 @@ index 6e3ed18..83d5876 100644
 +// core of its own, the RSP's audio tasks another, and the game's threads (one runs at a
 +// time) the first.
 +extern "C" void conker_vita_register_thread(const char* name);
++extern "C" int conker_vita_core3_mask(); // the fourth core when CapUnlocker allows it, else 0
 +// Priorities (lower is more urgent; the Vita runs a ready thread of higher priority at once, but
 +// one of the same priority only when the running one blocks): the VI and the timer, then the
 +// audio's RSP tasks, then the game, then the list reader. The renderer's GPU thread and expander
@@ -1691,7 +1722,9 @@ index 6e3ed18..83d5876 100644
 +        priority = 0x10000100 /* the default */;
 +    }
 +    else if (name == "SP Task Thread") {
-+        mask = SCE_KERNEL_CPU_MASK_USER_2;
++        // On core 3 when allowed (vita_platform.cpp), leaving core 2 to the expander.
++        const int core3 = conker_vita_core3_mask();
++        mask = core3 ? core3 : SCE_KERNEL_CPU_MASK_USER_2;
 +        priority = 0x10000100 /* the default */ - 16;
 +    }
 +    else if (name == "VI Thread" || name == "Timer Thread") {
@@ -1706,7 +1739,7 @@ index 6e3ed18..83d5876 100644
  #elif defined(__APPLE__)
  void ultramodern::set_native_thread_name(const std::string& name) {
      if (name.length() > 15) {
-@@ -150,8 +184,18 @@ void ultramodern::set_native_thread_name(const std::string& name) {
+@@ -150,8 +187,18 @@ void ultramodern::set_native_thread_name(const std::string& name) {
  void ultramodern::set_native_thread_priority(ThreadPriority pri) {}
  #endif
  
@@ -1725,11 +1758,51 @@ index 6e3ed18..83d5876 100644
      // If this thread's context was replaced by another thread or deleted, destroy it again from its own context.
      // This will trigger thread cleanup instead.
      if (TO_PTR(OSThread, ultramodern::this_thread())->context != thread_context) {
+@@ -369,3 +416,12 @@ void ultramodern::cleanup_thread(UltraThreadContext *cur_context) {
+ void ultramodern::join_thread_cleaner_thread() {
+     thread_cleaner_thread.join();
+ }
++
++#if defined(__vita__)
++extern "C" void conker_vita_resumed(uint64_t gap_us); // vita_platform.cpp
++void ultramodern::on_resumed(std::chrono::nanoseconds gap) {
++    conker_vita_resumed((uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(gap).count());
++}
++#else
++void ultramodern::on_resumed(std::chrono::nanoseconds) {}
++#endif
 diff --git a/ultramodern/src/timer.cpp b/ultramodern/src/timer.cpp
-index ee26c45..6feea55 100644
+index ee26c45..ee7f3ae 100644
 --- a/ultramodern/src/timer.cpp
 +++ b/ultramodern/src/timer.cpp
-@@ -119,6 +119,9 @@ void timer_thread(RDRAM_ARG1) {
+@@ -1,3 +1,4 @@
++#include <atomic>
+ #include <thread>
+ #include <variant>
+ #include <set>
+@@ -12,7 +13,20 @@
+ #endif
+ 
+ // Start time for the program
+-static std::chrono::high_resolution_clock::time_point start_time = std::chrono::high_resolution_clock::now();
++static const std::chrono::high_resolution_clock::time_point first_start_time = std::chrono::high_resolution_clock::now();
++// Time the process spent stopped (the console suspended, asleep or in another app) is taken out
++// of the game's clock (ultramodern::skip_time): the start moves forward by it, so the VIs,
++// osGetTime and the timers carry on from where they were instead of catching up at once.
++static std::atomic<int64_t> skipped_ns{0};
++static std::chrono::high_resolution_clock::time_point start_point() {
++    return first_start_time + std::chrono::duration_cast<std::chrono::high_resolution_clock::duration>(
++        std::chrono::nanoseconds{skipped_ns.load(std::memory_order_acquire)});
++}
++#define start_time start_point()
++
++void ultramodern::skip_time(std::chrono::nanoseconds gap) {
++    if (gap.count() > 0) skipped_ns.fetch_add(gap.count(), std::memory_order_acq_rel);
++}
+ // Offset of the duration since program start used to calculate the value for osGetTime. 
+ static int64_t ostime_offset = 0;
+ // Game speed multiplier (1 means no speedup)
+@@ -119,6 +133,9 @@ void timer_thread(RDRAM_ARG1) {
  
          // Determine how long to wait to reach the timer's timestamp
          auto wait_duration = ticks_to_timepoint(cur_timer->timestamp) - std::chrono::high_resolution_clock::now();
@@ -1739,3 +1812,14 @@ index ee26c45..6feea55 100644
  
          // Wait for either the duration to complete or a new action to come through
          if (wait_duration.count() >= 0 && timer_context.action_queue.wait_dequeue_timed(cur_action, wait_duration)) {
+@@ -128,6 +145,10 @@ void timer_thread(RDRAM_ARG1) {
+             // Process the new action
+             process_timer_action(cur_action);
+         }
++        else if (time_now() < cur_timer->timestamp) {
++            // The clock was moved on while waiting (skip_time after a suspend): not due yet.
++            active_timers.insert(cur_timer_);
++        }
+         else {
+             // Waiting for the timer completed, so send the timer's message to its message queue
+             ultramodern::enqueue_external_message_src(cur_timer->mq, cur_timer->msg, false, ultramodern::EventMessageSource::Timer);
