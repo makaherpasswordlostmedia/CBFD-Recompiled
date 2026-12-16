@@ -247,6 +247,7 @@ jobs:
           #include <SDL.h>
 
           #include "vita_platform.hpp"
+          #include "audio_hle.hpp"
           #include "bench.hpp"
           #include "controls.hpp"
           #include "menu.hpp"
@@ -430,6 +431,7 @@ jobs:
               }
               s.pad.buttons |= conker::vita::bench::scripted_vita_buttons();
               conker::vita::bench::scripted_stick(&s.pad.lx, &s.pad.ly);
+              conker::vita::bench::scripted_right_stick(&s.pad.rx, &s.pad.ry);
               {
                   std::lock_guard lock{input_mutex};
                   state = s;
@@ -509,12 +511,18 @@ jobs:
           }
 
           void conker::vita::queue_samples(int16_t* samples, size_t sample_count) {
+              // The audio HLE keeps the music apart from the buffer; one output port here, so it goes back in.
+              static std::vector<int16_t> music_samples;
+              if (music_samples.size() < sample_count) music_samples.resize(sample_count);
+              const int16_t* music = music_samples.data();
+              conker::audio_hle::take_music(samples, sample_count, music_samples.data());
+              auto sat = [](int v) { return (int16_t)std::max(-32768, std::min(32767, v)); };
               std::lock_guard lock{audio_mutex};
               const double step = (double)in_rate / (double)out_rate;
               const size_t in_frames = sample_count / 2;
               for (size_t i = 0; i < in_frames; i++) {
-                  const int16_t l = samples[i * 2 + 1];
-                  const int16_t r = samples[i * 2 + 0];
+                  const int16_t l = sat((int)samples[i * 2 + 1] + music[i * 2 + 1]);
+                  const int16_t r = sat((int)samples[i * 2 + 0] + music[i * 2 + 0]);
                   while (resample_phase < 1.0) {
                       frames_given++;
                       if (ring_count >= ring_frames) { last_l = l; last_r = r; return; }
@@ -551,6 +559,41 @@ jobs:
           extern "C" void conker_vita_register_thread(const char* name) {
               if (name) pthread_setname_np(name);
           }
+
+          // ---- hooks the (newer) Vita sources call
+          extern "C" int conker_vita_core3_mask() { return 0; }
+
+          extern "C" void conker_vita_debug_sticks(uint8_t* out) {
+              std::lock_guard lock{input_mutex};
+              out[0] = state.pad.lx; out[1] = state.pad.ly; out[2] = state.pad.rx; out[3] = state.pad.ry;
+          }
+
+          extern "C" void conker_vita_resumed(uint64_t gap_us) {
+              {
+                  std::lock_guard lock{audio_mutex};
+                  ring_read = 0; ring_count = 0; frames_given = 0; clock_start_us = 0; resample_phase = 0.0;
+              }
+              std::fprintf(stderr, "[ios] resumed after %llu ms stopped\n", (unsigned long long)(gap_us / 1000));
+          }
+
+          namespace conker { bool vita_swap_sticks_now(); }  // controls.cpp
+
+          void conker::vita::controls::camera_stick(float* x, float* y) {
+              *x = 0.0f; *y = 0.0f;
+              if (menu::is_open() || conker::vita_swap_sticks_now()) return;
+              controls::VitaState s;
+              {
+                  std::lock_guard lock{input_mutex};
+                  s = state;
+              }
+              const controls::Config& cfg = controls::current();
+              const bool other_is_right = cfg.stick == controls::StickSource::Left;
+              const auto axis = [](uint8_t v) { return std::max(-1.0f, std::min(1.0f, ((float)v - 128.0f) / 127.0f)); };
+              *x = axis(other_is_right ? s.pad.rx : s.pad.lx);
+              *y = axis(other_is_right ? s.pad.ry : s.pad.ly);
+              if (cfg.invert_other_x) *x = -*x;
+              if (cfg.invert_other_y) *y = -*y;
+          }
           EOF_CBFD_2
           mkdir -p ios-legacy/src
           cat > ios-legacy/src/ios_shims.c <<'EOF_CBFD_3'
@@ -574,6 +617,10 @@ jobs:
               return (flags & AT_REMOVEDIR) ? rmdir(path) : unlink(path);
           }
           DIR* fdopendir(int fd) { (void)fd; errno = ENOSYS; return 0; }
+
+          // ARM EABI divmod helpers (no compiler-rt here); only sljit references them. r0 = quotient, r1 = remainder.
+          unsigned long long __aeabi_uidivmod(unsigned n, unsigned d) { unsigned q = d ? n / d : 0, r = d ? n % d : 0; return ((unsigned long long)r << 32) | q; }
+          long long __aeabi_idivmod(int n, int d) { int q = d ? n / d : 0, r = d ? n % d : 0; return ((long long)(unsigned)r << 32) | (unsigned)q; }
           EOF_CBFD_3
           mkdir -p ios-legacy/src
           cat > ios-legacy/src/ios_sljit_wx.h <<'EOF_CBFD_4'
@@ -2441,6 +2488,8 @@ jobs:
           python3 -I ios-legacy/scripts/patch_recomp_h.py tools/N64ModernRuntime/N64Recomp/include/recomp.h tools/N64Recomp/include/recomp.h
           sed -i 's|#include "gxm_backend.inc"|#include "gles2_backend.inc"|' vita/src/vita_renderer.cpp
           grep -q gles2_backend.inc vita/src/vita_renderer.cpp
+          # the iOS hooks must be declared outside the renderer's anonymous namespace
+          sed -i '0,/#include/s//#include "ios_platform.hpp"\n#include/' vita/src/vita_renderer.cpp
           python3 -I - <<'PY'
           import re
           p='vita/src/vita_platform.hpp'
