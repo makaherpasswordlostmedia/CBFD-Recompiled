@@ -2157,6 +2157,10 @@ jobs:
           tar -xzf "$TAR" -C "$R/third_party"
           mv "$R/third_party/SDL2-$VER" "$DEST"
           patch -d "$DEST" -p1 < "$R/patches/sdl2-ios7.patch"
+          # SDK 9.3 lacks iOS 10 types (UIApplicationOpenURLOptionsKey): use the old openURL: delegate.
+          F="$DEST/src/video/uikit/SDL_uikitappdelegate.m"
+          grep -q 'TARGET_OS_TV || (defined(__IPHONE_9_0)' "$F"
+          sed -i 's/^#if TARGET_OS_TV || (defined(__IPHONE_9_0) && __IPHONE_OS_VERSION_MIN_REQUIRED >= __IPHONE_9_0)/#if 0/' "$F"
           echo "SDL $VER ready (iOS 7 patch applied) at $DEST"
           EOF_CBFD_14
           mkdir -p ios-legacy/scripts
