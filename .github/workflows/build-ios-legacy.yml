@@ -576,7 +576,15 @@ jobs:
           DIR* fdopendir(int fd) { (void)fd; errno = ENOSYS; return 0; }
           EOF_CBFD_3
           mkdir -p ios-legacy/src
-          cat > ios-legacy/src/main_ios.cpp <<'EOF_CBFD_4'
+          cat > ios-legacy/src/ios_sljit_wx.h <<'EOF_CBFD_4'
+          // sljit's Apple executable allocator calls this (W^X toggling, arm64 only); a no-op on armv7 iOS 7.
+          // (sljit is only used for mod JIT, which this port doesn't run.)
+          #ifndef SLJIT_UPDATE_WX_FLAGS
+          #define SLJIT_UPDATE_WX_FLAGS(from, to, enable_exec) do { } while (0)
+          #endif
+          EOF_CBFD_4
+          mkdir -p ios-legacy/src
+          cat > ios-legacy/src/main_ios.cpp <<'EOF_CBFD_5'
           // PS Vita host for Conker's Bad Fur Day (US), recompiled with N64Recomp.
           //
           // Boots straight into the game (there's no launcher): the ROM is read from
@@ -1031,9 +1039,9 @@ jobs:
               sceKernelExitProcess(0);
               return EXIT_SUCCESS;
           }
-          EOF_CBFD_4
+          EOF_CBFD_5
           mkdir -p ios-legacy/src
-          cat > ios-legacy/src/gles2_backend.inc <<'EOF_CBFD_5'
+          cat > ios-legacy/src/gles2_backend.inc <<'EOF_CBFD_6'
           // The renderer's back for iOS (OpenGL ES 2.0), in place of vita/src/gxm_backend.inc.
           // Same class name and public API; the front (vita_renderer.cpp) is unchanged.
           // Differences from the sceGxm back:
@@ -1776,9 +1784,9 @@ jobs:
           };
 
           std::atomic<uint32_t> GxmBackend::frames_shown{0};
-          EOF_CBFD_5
+          EOF_CBFD_6
           mkdir -p ios-legacy/include
-          cat > ios-legacy/include/malloc.h <<'EOF_CBFD_6'
+          cat > ios-legacy/include/malloc.h <<'EOF_CBFD_7'
           // iOS has no <malloc.h>/memalign: the Vita-patched runtime uses both.
           #pragma once
           #include <stdlib.h>
@@ -1787,12 +1795,12 @@ jobs:
               if (alignment < sizeof(void*)) alignment = sizeof(void*);
               return posix_memalign(&p, alignment, size) == 0 ? p : 0;
           }
-          EOF_CBFD_6
-          mkdir -p ios-legacy/include
-          cat > ios-legacy/include/vitashark.h <<'EOF_CBFD_7'
-          #include "psp2_compat.h"
           EOF_CBFD_7
-          cat > ios-legacy/CMakeLists.txt <<'EOF_CBFD_8'
+          mkdir -p ios-legacy/include
+          cat > ios-legacy/include/vitashark.h <<'EOF_CBFD_8'
+          #include "psp2_compat.h"
+          EOF_CBFD_8
+          cat > ios-legacy/CMakeLists.txt <<'EOF_CBFD_9'
           # Conker's Bad Fur Day: Recompiled - iOS 7 / armv7 (32-bit). Cross-compiled from Linux (Theos LLVM + iPhoneOS 9.3 SDK).
           # The Vita port's sources are reused (compiled with -D__vita__=1 so all of its 32-bit fixes apply); the sceGxm
           # renderer back is replaced by ios-legacy/src/gles2_backend.inc, the platform layer by ios_platform.cpp.
@@ -1835,7 +1843,7 @@ jobs:
 
           # ---- the runtime (ultramodern, librecomp), patched by the Vita port's submodule patches
           add_compile_definitions(NDEBUG __vita__=1 CONKER_IOS_LEGACY=1 "CONKER_VITA_DATA_DIR=\".\"")
-          add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-faligned-allocation>")
+          add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-faligned-allocation>" "$<$<COMPILE_LANGUAGE:C>:SHELL:-include ${IOS_DIR}/src/ios_sljit_wx.h>")
           include_directories(BEFORE "${IOS_DIR}/include" "${IOS_DIR}/src")
           set(FMT_OS OFF CACHE BOOL "" FORCE)
           add_subdirectory("${RUNTIME_DIR}" "${CMAKE_BINARY_DIR}/N64ModernRuntime")
@@ -1879,9 +1887,9 @@ jobs:
             "-framework CoreGraphics" "-framework AudioToolbox" "-framework CoreAudio" "-framework CoreMotion"
             "-framework CoreFoundation" "-framework AVFoundation" "-framework CoreVideo" "-framework CoreMedia"
             "-weak_framework GameController" "-Wl,-dead_strip" "-Wl,-map,${CMAKE_BINARY_DIR}/ConkerIOS.map")
-          EOF_CBFD_8
+          EOF_CBFD_9
           mkdir -p ios-legacy/cmake
-          cat > ios-legacy/cmake/ios-armv7-toolchain.cmake <<'EOF_CBFD_9'
+          cat > ios-legacy/cmake/ios-armv7-toolchain.cmake <<'EOF_CBFD_10'
           # CMake toolchain: 32-bit iOS (armv7, deploy target iOS 7.0) from Linux, modern static libc++ (C++20).
           # Inputs (env or -D): THEOS (dir holding toolchain/ and sdks/), COD_CXX (cxx-armv7 dir from build_libcxx.sh).
           if(NOT DEFINED THEOS AND DEFINED ENV{THEOS})
@@ -1944,16 +1952,16 @@ jobs:
           set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
           set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
           set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
-          EOF_CBFD_9
+          EOF_CBFD_10
           mkdir -p ios-legacy/cmake
-          cat > ios-legacy/cmake/ios-armv7-ar-override.cmake <<'EOF_CBFD_10'
+          cat > ios-legacy/cmake/ios-armv7-ar-override.cmake <<'EOF_CBFD_11'
           # Loaded via CMAKE_USER_MAKE_RULES_OVERRIDE: use llvm-ar/ranlib instead of Darwin's libtool (absent on Linux).
           foreach(L C CXX ASM OBJC OBJCXX)
             set(CMAKE_${L}_CREATE_STATIC_LIBRARY "<CMAKE_AR> qc <TARGET> <LINK_FLAGS> <OBJECTS>" "<CMAKE_RANLIB> <TARGET>")
           endforeach()
-          EOF_CBFD_10
+          EOF_CBFD_11
           mkdir -p ios-legacy/scripts
-          cat > ios-legacy/scripts/setup_toolchain.sh <<'EOF_CBFD_11'
+          cat > ios-legacy/scripts/setup_toolchain.sh <<'EOF_CBFD_12'
           #!/usr/bin/env bash
           # Usage: setup_toolchain.sh [PREFIX]   (default $PWD/theos).  Idempotent.
           # Installs iOS clang/ld64 toolchain into PREFIX/toolchain and iPhoneOS9.3.sdk into PREFIX/sdks.
@@ -1990,9 +1998,9 @@ jobs:
           "$BIN/clang" --version
           ls -d "$SDK"
           echo "THEOS=$THEOS"
-          EOF_CBFD_11
+          EOF_CBFD_12
           mkdir -p ios-legacy/scripts
-          cat > ios-legacy/scripts/build_libcxx.sh <<'EOF_CBFD_12'
+          cat > ios-legacy/scripts/build_libcxx.sh <<'EOF_CBFD_13'
           #!/usr/bin/env bash
           # Usage: build_libcxx.sh [PREFIX]   (default $PWD/theos; must already hold toolchain+sdks via setup_toolchain.sh)
           # Builds static libc++/libc++abi (LLVM 19.1.7) for armv7-apple-ios and installs to PREFIX/cxx-armv7
@@ -2130,9 +2138,9 @@ jobs:
           "$BIN/llvm-ranlib" "$OUT/lib/libc++.a"
 
           echo "build_libcxx: libc++ done in $(( $(date +%s) - START ))s"
-          EOF_CBFD_12
+          EOF_CBFD_13
           mkdir -p ios-legacy/scripts
-          cat > ios-legacy/scripts/fetch_sdl.sh <<'EOF_CBFD_13'
+          cat > ios-legacy/scripts/fetch_sdl.sh <<'EOF_CBFD_14'
           #!/usr/bin/env bash
           # Fetch SDL 2.32.10 into ios-legacy/third_party/SDL and apply the iOS 7 / SDK 9.3 patch.
           # Usage: fetch_sdl.sh [path/to/SDL2-2.32.10.tar.gz]   (downloads if no tarball is given)
@@ -2150,9 +2158,9 @@ jobs:
           mv "$R/third_party/SDL2-$VER" "$DEST"
           patch -d "$DEST" -p1 < "$R/patches/sdl2-ios7.patch"
           echo "SDL $VER ready (iOS 7 patch applied) at $DEST"
-          EOF_CBFD_13
+          EOF_CBFD_14
           mkdir -p ios-legacy/scripts
-          cat > ios-legacy/scripts/package_ios.sh <<'EOF_CBFD_14'
+          cat > ios-legacy/scripts/package_ios.sh <<'EOF_CBFD_15'
           #!/usr/bin/env bash
           # Usage: package_ios.sh <build-dir> [out-dir]
           # -> <out>/ConkerIOS.ipa (ldid fake-signed). No game data inside: copy your US ROM as baserom.us.z64
@@ -2171,9 +2179,9 @@ jobs:
           if [ -n "$LDID" ]; then "$LDID" -S"$R/resources/entitlements.plist" "$APP/ConkerIOS"; else echo "warning: ldid not found, binary unsigned"; fi
           (cd "$OUT" && rm -f ConkerIOS.ipa && zip -qr ConkerIOS.ipa Payload)
           echo "built $OUT/ConkerIOS.ipa"
-          EOF_CBFD_14
+          EOF_CBFD_15
           mkdir -p ios-legacy/scripts
-          cat > ios-legacy/scripts/patch_recomp_h.py <<'EOF_CBFD_15'
+          cat > ios-legacy/scripts/patch_recomp_h.py <<'EOF_CBFD_16'
           #!/usr/bin/env python3
           """32-bit host fix for N64Recomp's recomp.h (the Vita port's snapshot lacks it):
            - guest addresses are folded into RDRAM with RECOMP_ADDR (a 32-bit host can't subtract 0xFFFFFFFF80000000
@@ -2208,9 +2216,9 @@ jobs:
           ''', 1)
               open(path, 'w').write(s)
               print('patched', path, n, 'sites')
-          EOF_CBFD_15
+          EOF_CBFD_16
           mkdir -p ios-legacy/resources
-          cat > ios-legacy/resources/Info.plist <<'EOF_CBFD_16'
+          cat > ios-legacy/resources/Info.plist <<'EOF_CBFD_17'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -2239,9 +2247,9 @@ jobs:
           	<key>UIFileSharingEnabled</key><true/>
           </dict>
           </plist>
-          EOF_CBFD_16
+          EOF_CBFD_17
           mkdir -p ios-legacy/resources
-          cat > ios-legacy/resources/entitlements.plist <<'EOF_CBFD_17'
+          cat > ios-legacy/resources/entitlements.plist <<'EOF_CBFD_18'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -2250,9 +2258,9 @@ jobs:
           	<true/>
           </dict>
           </plist>
-          EOF_CBFD_17
+          EOF_CBFD_18
           mkdir -p ios-legacy/patches
-          cat > ios-legacy/patches/sdl2-ios7.patch <<'EOF_CBFD_18'
+          cat > ios-legacy/patches/sdl2-ios7.patch <<'EOF_CBFD_19'
           diff -ruN a/CMakeLists.txt b/CMakeLists.txt
           --- a/CMakeLists.txt	2026-11-10 05:41:22.490892773 +0000
           +++ b/CMakeLists.txt	2026-11-10 05:41:22.495429990 +0000
@@ -2413,7 +2421,7 @@ jobs:
                }
 
                /* Integer truncation of fractional values matches SDL_uikitmetalview and
-          EOF_CBFD_18
+          EOF_CBFD_19
           # psp2 headers -> one compat header
           for h in psp2/apputil psp2/audioout psp2/ctrl psp2/display psp2/gxm psp2/io/stat psp2/kernel/clib psp2/kernel/cpu \
                    psp2/kernel/processmgr psp2/kernel/sysmem psp2/kernel/threadmgr psp2/power psp2/sysmodule psp2/system_param psp2/touch; do
