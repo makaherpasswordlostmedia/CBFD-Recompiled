@@ -555,11 +555,6 @@ jobs:
           }
 
 
-          // Threads announce themselves by name (the Vita's crash-dump hook); here just the debugger's name.
-          extern "C" void conker_vita_register_thread(const char* name) {
-              if (name) pthread_setname_np(name);
-          }
-
           // ---- hooks the (newer) Vita sources call
           extern "C" int conker_vita_core3_mask() { return 0; }
 
