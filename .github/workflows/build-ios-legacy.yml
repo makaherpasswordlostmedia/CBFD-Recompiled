@@ -1396,7 +1396,8 @@ jobs:
                       return;
                   }
                   Program& p = programs[d.program];
-                  if (!p.valid || icount == 0) {
+                  if (icount == 0) return;   // empty draw: nothing to do (the sceGxm back skips these too)
+                  if (!p.valid) {
                       if (dropped++ < 12) std::fprintf(stderr, "[gles2] drop: program %u valid=%d icount=%u\n", d.program, (int)p.valid, icount);
                       return;
                   }
@@ -1429,6 +1430,21 @@ jobs:
                   SDL_GL_GetDrawableSize(g_ios_window, &W, &H);
                   if (W <= 0 || H <= 0) { W = screen_width; H = screen_height; }
                   glBindFramebuffer(GL_FRAMEBUFFER, default_fbo);
+                  {
+                      // The size that counts is the one of the colour renderbuffer SDL made: use it for the viewport.
+                      GLint rb = 0, rw = 0, rh = 0;
+                      glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &rb);
+                      if (rb) {
+                          GLint old = 0;
+                          glGetIntegerv(GL_RENDERBUFFER_BINDING, &old);
+                          glBindRenderbuffer(GL_RENDERBUFFER, rb);
+                          glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &rw);
+                          glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &rh);
+                          glBindRenderbuffer(GL_RENDERBUFFER, old);
+                      }
+                      if (presents < 12 && (rw != W || rh != H)) std::fprintf(stderr, "[gles2] drawable %dx%d but the colour renderbuffer %d is %dx%d: using the latter\n", W, H, rb, rw, rh);
+                      if (rw > 0 && rh > 0) { W = rw; H = rh; }
+                  }
                   cur_fbo = ~0u;
                   st.scissor_w = -1;
                   glViewport(0, 0, W, H);
@@ -1487,6 +1503,22 @@ jobs:
                       glDrawArrays(GL_TRIANGLES, 0, (GLsizei)std::min<size_t>(menu.size(), 65535));
                       glViewport(0, 0, W, H);
                   }
+                  // Diagnostic marker for the first minutes: a magenta square (top left) and a cyan one (top right)
+                  // straight into the default framebuffer. If they are on screen, presenting works.
+                  if (presents < 1800) {
+                      const float mw = 120.0f / W * 2, mh = 120.0f / H * 2;
+                      auto V = [&](float x, float y, uint8_t r, uint8_t g, uint8_t b) { GLVertex v{}; v.x = x; v.y = y; v.w = 1; v.color[0] = r; v.color[1] = g; v.color[2] = b; v.color[3] = 255; v.u0 = v.v0 = 0.5f; return v; };
+                      GLVertex mk[12] = {
+                          V(-1, 1, 255, 0, 255), V(-1 + mw, 1, 255, 0, 255), V(-1, 1 - mh, 255, 0, 255),
+                          V(-1 + mw, 1, 255, 0, 255), V(-1 + mw, 1 - mh, 255, 0, 255), V(-1, 1 - mh, 255, 0, 255),
+                          V(1 - mw, 1, 0, 255, 255), V(1, 1, 0, 255, 255), V(1 - mw, 1 - mh, 0, 255, 255),
+                          V(1, 1, 0, 255, 255), V(1, 1 - mh, 0, 255, 255), V(1 - mw, 1 - mh, 0, 255, 255) };
+                      set_state(false, GL_ONE, GL_ZERO, true, false, GL_ALWAYS, false, 0);
+                      use_program(ui_prog);
+                      set_texture(0, TEX_WHITE);
+                      set_attribs(mk);
+                      glDrawArrays(GL_TRIANGLES, 0, 12);
+                  }
                   // The touch controls.
                   overlay.clear();
                   ios_collect_overlay(overlay, W, H);
@@ -1513,7 +1545,16 @@ jobs:
                       check("present end");
                   }
                   // The default framebuffer's colour renderbuffer must be bound for the swap (SDL presents it).
+                  if (diag) {
+                      std::fprintf(stderr, "[gles2] present #%u: swapping (current window %p, context %p, ours %p/%p)\n", presents, (void*)SDL_GL_GetCurrentWindow(),
+                          (void*)SDL_GL_GetCurrentContext(), (void*)g_ios_window, (void*)g_ios_gl);
+                  }
                   SDL_GL_SwapWindow(g_ios_window);
+                  if (diag) {
+                      const char* err = SDL_GetError();
+                      std::fprintf(stderr, "[gles2] present #%u: swapped (SDL error: '%s')\n", presents, err ? err : "");
+                      check("swap");
+                  }
                   frames_shown++;
               }
               static std::atomic<uint32_t> frames_shown;
