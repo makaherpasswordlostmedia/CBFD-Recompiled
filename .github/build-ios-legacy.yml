@@ -1,0 +1,2701 @@
+name: Build iOS 7 armv7 (legacy, 32-bit)
+
+# Self-contained: this file generates ios-legacy/ (GLES2 renderer back, SDL2 platform layer, CMake, packaging),
+# patches the Vita port's sources, recompiles the game from YOUR ROM and builds ConkerIOS.ipa / .deb.
+# ROM: secrets ROM_REPO (+ ROM_REPO_TOKEN) = a private repo holding baserom.us.z64, or secret ROM_URL = direct link.
+
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/build-ios-legacy.yml']
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake clang lld python3 zip xz-utils bzip2 curl git dpkg-dev
+
+      - name: Submodules (N64Recomp, N64ModernRuntime)
+        run: |
+          git submodule update --init --recursive tools/N64Recomp tools/N64ModernRuntime
+
+      - name: Get the ROM
+        env:
+          ROM_REPO: ${{ secrets.ROM_REPO }}
+          ROM_REPO_TOKEN: ${{ secrets.ROM_REPO_TOKEN }}
+          ROM_URL: ${{ secrets.ROM_URL }}
+        run: |
+          mkdir -p conker
+          if [ -n "$ROM_REPO" ]; then
+            git clone --depth 1 "https://x-access-token:${ROM_REPO_TOKEN}@github.com/${ROM_REPO}.git" /tmp/romrepo
+            f=$(find /tmp/romrepo -iname 'baserom*.z64' -o -iname '*.z64' | head -n1)
+            cp "$f" conker/baserom.us.z64
+          elif [ -n "$ROM_URL" ]; then
+            curl -fsSL "$ROM_URL" -o conker/baserom.us.z64
+          else
+            echo "::error::set secret ROM_REPO (+ROM_REPO_TOKEN) or ROM_URL"; exit 1
+          fi
+          python3 -c "import sys; sys.path.insert(0,'recomp'); import unpack_rom; unpack_rom.unpack(open('conker/baserom.us.z64','rb').read())"
+
+      - name: Generate ios-legacy/
+        run: |
+          mkdir -p ios-legacy/src
+          cat > ios-legacy/src/psp2_compat.h <<'EOF_CBFD_0'
+          // psp2_compat.h - just enough of the PS Vita SDK's kernel/ctrl/touch/appUtil API for the
+          // shared Vita sources (renderer front, menu, controls, bench...) to build on 32-bit iOS.
+          // Everything is implemented over pthreads / mach on iOS 7. The psp2/*.h and vitashark.h
+          // include paths all resolve to this file (the workflow generates one-line forwarders).
+          #ifndef CONKER_PSP2_COMPAT_H
+          #define CONKER_PSP2_COMPAT_H
+
+          #include <cstdint>
+          #include <cstddef>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <cstring>
+          #include <cerrno>
+          #include <cstdarg>
+          #include <pthread.h>
+          #include <unistd.h>
+          #include <sys/stat.h>
+          #include <sys/time.h>
+          #include <mach/mach_time.h>
+
+          typedef int SceUID;
+          typedef uint32_t SceSize;
+          typedef uint32_t SceUInt;
+          typedef uint32_t SceUInt32;
+          typedef int32_t SceInt32;
+          typedef uint8_t SceUInt8;
+          typedef uint8_t SceChar8;
+          typedef uint64_t SceUInt64;
+
+          // ---------------------------------------------------------------- time
+          inline uint64_t sceKernelGetProcessTimeWide() {
+              static mach_timebase_info_data_t tb = {0, 0};
+              if (tb.denom == 0) mach_timebase_info(&tb);
+              const uint64_t t = mach_absolute_time();
+              const uint64_t ns = (t / tb.denom) * tb.numer + (t % tb.denom) * tb.numer / tb.denom;
+              return ns / 1000;
+          }
+          inline uint32_t sceKernelGetProcessTimeLow() { return (uint32_t)sceKernelGetProcessTimeWide(); }
+          inline int sceKernelDelayThread(uint32_t us) { usleep(us); return 0; }
+
+          // ---------------------------------------------------------------- semaphores
+          namespace conker_compat {
+              struct Sema {
+                  pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+                  pthread_cond_t c = PTHREAD_COND_INITIALIZER;
+                  int count = 0, max = 0;
+                  bool used = false;
+              };
+              constexpr int max_semas = 64;
+              inline Sema* semas() { static Sema s[max_semas]; return s; }
+              inline pthread_mutex_t* table_lock() { static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; return &m; }
+          }
+          inline SceUID sceKernelCreateSema(const char*, uint32_t, int init, int max, void*) {
+              pthread_mutex_lock(conker_compat::table_lock());
+              SceUID id = -1;
+              for (int i = 0; i < conker_compat::max_semas; i++) {
+                  if (!conker_compat::semas()[i].used) {
+                      conker_compat::Sema& s = conker_compat::semas()[i];
+                      s.used = true; s.count = init; s.max = max; id = i + 1;
+                      break;
+                  }
+              }
+              pthread_mutex_unlock(conker_compat::table_lock());
+              return id;
+          }
+          inline int sceKernelSignalSema(SceUID id, int n) {
+              if (id <= 0) return -1;
+              conker_compat::Sema& s = conker_compat::semas()[id - 1];
+              pthread_mutex_lock(&s.m);
+              s.count += n;
+              if (s.max > 0 && s.count > s.max) s.count = s.max;
+              pthread_cond_broadcast(&s.c);
+              pthread_mutex_unlock(&s.m);
+              return 0;
+          }
+          inline int sceKernelWaitSema(SceUID id, int n, uint32_t*) {
+              if (id <= 0) return -1;
+              conker_compat::Sema& s = conker_compat::semas()[id - 1];
+              pthread_mutex_lock(&s.m);
+              while (s.count < n) pthread_cond_wait(&s.c, &s.m);
+              s.count -= n;
+              pthread_mutex_unlock(&s.m);
+              return 0;
+          }
+          inline int sceKernelDeleteSema(SceUID id) {
+              if (id <= 0) return -1;
+              pthread_mutex_lock(conker_compat::table_lock());
+              conker_compat::semas()[id - 1].used = false;
+              pthread_mutex_unlock(conker_compat::table_lock());
+              return 0;
+          }
+
+          // ---------------------------------------------------------------- threads (priorities and affinity: no-ops)
+          #define SCE_KERNEL_CPU_MASK_USER_0 0x10000
+          #define SCE_KERNEL_CPU_MASK_USER_1 0x20000
+          #define SCE_KERNEL_CPU_MASK_USER_2 0x40000
+          inline SceUID sceKernelGetThreadId() { return (SceUID)(uintptr_t)pthread_mach_thread_np(pthread_self()); }
+          inline int sceKernelChangeThreadCpuAffinityMask(SceUID, int) { return 0; }
+          inline int sceKernelChangeThreadPriority(SceUID, int) { return 0; }
+          struct SceKernelThreadInfo { uint32_t size = sizeof(SceKernelThreadInfo); uint32_t currentPriority = 0; uint32_t initPriority = 0; uint64_t runClocks = 0; };
+          inline int sceKernelGetThreadInfo(SceUID, SceKernelThreadInfo*) { return -1; }
+
+          // ---------------------------------------------------------------- misc kernel
+          inline void sceKernelExitProcess(int code) { std::exit(code); }
+          inline int sceClibPrintf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+          inline int sceClibPrintf(const char* fmt, ...) {
+              va_list ap; va_start(ap, fmt); int r = vfprintf(stderr, fmt, ap); va_end(ap); return r;
+          }
+          inline int sceIoMkdir(const char* path, int mode) { return mkdir(path, (mode_t)mode); }
+
+          // ---------------------------------------------------------------- controller
+          #define SCE_CTRL_SELECT    0x00000001
+          #define SCE_CTRL_L3        0x00000002
+          #define SCE_CTRL_R3        0x00000004
+          #define SCE_CTRL_START     0x00000008
+          #define SCE_CTRL_UP        0x00000010
+          #define SCE_CTRL_RIGHT     0x00000020
+          #define SCE_CTRL_DOWN      0x00000040
+          #define SCE_CTRL_LEFT      0x00000080
+          #define SCE_CTRL_LTRIGGER  0x00000100
+          #define SCE_CTRL_RTRIGGER  0x00000200
+          #define SCE_CTRL_L1        0x00000400
+          #define SCE_CTRL_R1        0x00000800
+          #define SCE_CTRL_TRIANGLE  0x00001000
+          #define SCE_CTRL_CIRCLE    0x00002000
+          #define SCE_CTRL_CROSS     0x00004000
+          #define SCE_CTRL_SQUARE    0x00008000
+          struct SceCtrlData {
+              uint64_t timeStamp = 0;
+              uint32_t buttons = 0;
+              uint8_t lx = 128, ly = 128, rx = 128, ry = 128;
+              uint8_t reserved[16] = {};
+          };
+
+          // ---------------------------------------------------------------- touch (the Vita's panels: unused on iOS)
+          #define SCE_TOUCH_MAX_REPORT 8
+          struct SceTouchReport { uint8_t id = 0, force = 0; int16_t x = 0, y = 0; };
+          struct SceTouchData {
+              uint64_t timeStamp = 0;
+              uint32_t status = 0;
+              uint32_t reportNum = 0;
+              SceTouchReport report[SCE_TOUCH_MAX_REPORT];
+          };
+
+          // ---------------------------------------------------------------- system language (appUtil)
+          #define SCE_SYSTEM_PARAM_ID_LANG 1
+          #define SCE_SYSTEM_PARAM_LANG_ENGLISH_US 1
+          #define SCE_SYSTEM_PARAM_LANG_FRENCH 2
+          #define SCE_SYSTEM_PARAM_LANG_SPANISH 3
+          #define SCE_SYSTEM_PARAM_LANG_GERMAN 4
+          #define SCE_SYSTEM_PARAM_LANG_ITALIAN 5
+          #define SCE_SYSTEM_PARAM_LANG_PORTUGUESE_PT 7
+          #define SCE_SYSTEM_PARAM_LANG_PORTUGUESE_BR 17
+          // Implemented in ios_platform.cpp (reads the device's preferred language).
+          extern "C" int conker_ios_language(void);
+          inline int sceAppUtilSystemParamGetInt(int, int* value) { *value = conker_ios_language(); return 0; }
+
+          #endif
+          EOF_CBFD_0
+          mkdir -p ios-legacy/src
+          cat > ios-legacy/src/ios_platform.hpp <<'EOF_CBFD_1'
+          // iOS-side hooks shared by the GLES2 backend and the platform layer.
+          #ifndef CONKER_IOS_PLATFORM_HPP
+          #define CONKER_IOS_PLATFORM_HPP
+          #include <atomic>
+          #include <cstdint>
+          #include <vector>
+          #include <SDL.h>
+
+          struct IosRect { float x, y, w, h; uint8_t r, g, b, a; };  // pixels of the drawable, y down
+
+          extern SDL_Window* g_ios_window;
+          extern SDL_GLContext g_ios_gl;
+          extern std::atomic<bool> g_ios_background;   // GL must not be touched while true
+
+          // Called by the renderer's thread once per presented frame: the touch controls to draw.
+          void ios_collect_overlay(std::vector<IosRect>& out, int drawable_w, int drawable_h);
+          #endif
+          EOF_CBFD_1
+          mkdir -p ios-legacy/src
+          cat > ios-legacy/src/ios_platform.cpp <<'EOF_CBFD_2'
+          // iOS (SDL2 + OpenGL ES 2) platform layer: the Vita's vita_platform.hpp API on touch controls,
+          // SDL audio and an SDL window. See also gles2_backend.inc.
+          #include <algorithm>
+          #include <atomic>
+          #include <cmath>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <cstring>
+          #include <map>
+          #include <mutex>
+          #include <vector>
+          #include <unistd.h>
+          #include <pthread.h>
+
+          #include <SDL.h>
+
+          #include "vita_platform.hpp"
+          #include "audio_hle.hpp"
+          #include "bench.hpp"
+          #include "controls.hpp"
+          #include "menu.hpp"
+          #include "ios_platform.hpp"
+
+          namespace controls = conker::vita::controls;
+          namespace menu = conker::vita::menu;
+
+          SDL_Window* g_ios_window = nullptr;
+          SDL_GLContext g_ios_gl = nullptr;
+          std::atomic<bool> g_ios_background{false};
+
+          // ---------------------------------------------------------------- start up
+          static int g_language = SCE_SYSTEM_PARAM_LANG_ENGLISH_US;
+          extern "C" int conker_ios_language(void) { return g_language; }
+
+          static int SDLCALL lifecycle(void*, SDL_Event* e) {
+              switch (e->type) {
+                  case SDL_APP_WILLENTERBACKGROUND: g_ios_background = true; SDL_Delay(120); break;
+                  case SDL_APP_DIDENTERFOREGROUND: g_ios_background = false; break;
+                  case SDL_APP_TERMINATING: break;
+                  default: break;
+              }
+              return 1;
+          }
+
+          bool ios_platform_init() {
+              // Documents/ is the data dir (iTunes file sharing: the ROM goes there).
+              if (const char* home = std::getenv("HOME")) {
+                  std::string docs = std::string(home) + "/Documents";
+                  if (chdir(docs.c_str()) != 0) std::fprintf(stderr, "chdir(%s) failed\n", docs.c_str());
+              }
+              SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+              SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "1");
+              SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+              if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS) != 0) {
+                  std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
+                  return false;
+              }
+              SDL_AddEventWatch(lifecycle, nullptr);
+              SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+              SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+              SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+              SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
+              SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
+              SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
+              SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
+              Uint32 flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_BORDERLESS;
+              if (access("lowres.txt", F_OK) != 0) flags |= SDL_WINDOW_ALLOW_HIGHDPI;  // lowres.txt: native points only
+              g_ios_window = SDL_CreateWindow("Conker", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 0, 0, flags);
+              if (!g_ios_window) { std::fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError()); return false; }
+              g_ios_gl = SDL_GL_CreateContext(g_ios_window);
+              if (!g_ios_gl) { std::fprintf(stderr, "SDL_GL_CreateContext: %s\n", SDL_GetError()); return false; }
+              SDL_GL_MakeCurrent(g_ios_window, nullptr);   // the renderer's thread takes it
+              // Language from the device's locale.
+              if (SDL_Locale* loc = SDL_GetPreferredLocales()) {
+                  const char* l = loc[0].language ? loc[0].language : "en";
+                  if (!std::strcmp(l, "fr")) g_language = SCE_SYSTEM_PARAM_LANG_FRENCH;
+                  else if (!std::strcmp(l, "es")) g_language = SCE_SYSTEM_PARAM_LANG_SPANISH;
+                  else if (!std::strcmp(l, "de")) g_language = SCE_SYSTEM_PARAM_LANG_GERMAN;
+                  else if (!std::strcmp(l, "it")) g_language = SCE_SYSTEM_PARAM_LANG_ITALIAN;
+                  else if (!std::strcmp(l, "pt")) g_language = (loc[0].country && !std::strcmp(loc[0].country, "PT")) ? SCE_SYSTEM_PARAM_LANG_PORTUGUESE_PT : SCE_SYSTEM_PARAM_LANG_PORTUGUESE_BR;
+                  SDL_free(loc);
+              }
+              return true;
+          }
+
+          // ---------------------------------------------------------------- touch controls
+          namespace {
+              struct Finger { float x, y, ox, oy; int role; };   // role: 0 buttons, 1 left stick, 2 right stick
+              std::map<SDL_FingerID, Finger> fingers;
+              std::mutex input_mutex;
+              controls::VitaState state{};
+              std::mutex overlay_mutex;
+              std::vector<IosRect> overlay_pts;       // in window points
+              float overlay_win_w = 1, overlay_win_h = 1;
+              std::atomic<bool> quit_flag{false};
+
+              struct Btn { uint32_t bit; float cx, cy, hw, hh; };   // layout in units of H, anchors: x from left (cx>=0) or right (cx<0)
+
+              void layout(float W, float H, std::vector<std::pair<uint32_t, IosRect>>& out) {
+                  auto R = [&](uint32_t bit, float cx, float cy, float w, float h) {
+                      const float px = cx >= 0 ? cx * H : W + cx * H;
+                      out.push_back({ bit, IosRect{ px - w * H / 2, cy * H - h * H / 2, w * H, h * H, 255, 255, 255, 0 } });
+                  };
+                  // Face diamond at the bottom right.
+                  R(SCE_CTRL_CROSS, -0.30f, 0.86f, 0.17f, 0.17f);
+                  R(SCE_CTRL_CIRCLE, -0.14f, 0.70f, 0.17f, 0.17f);
+                  R(SCE_CTRL_SQUARE, -0.46f, 0.70f, 0.17f, 0.17f);
+                  R(SCE_CTRL_TRIANGLE, -0.30f, 0.54f, 0.17f, 0.17f);
+                  // Shoulders: L/R triggers and L1/R1.
+                  R(SCE_CTRL_LTRIGGER, 0.14f, 0.07f, 0.24f, 0.11f);
+                  R(SCE_CTRL_L1, 0.14f, 0.20f, 0.24f, 0.11f);
+                  R(SCE_CTRL_RTRIGGER, -0.14f, 0.07f, 0.24f, 0.11f);
+                  R(SCE_CTRL_R1, -0.14f, 0.20f, 0.24f, 0.11f);
+                  // Start / Select, top centre.
+                  out.push_back({ SCE_CTRL_SELECT, IosRect{ W / 2 - 0.27f * H, 0.02f * H, 0.24f * H, 0.09f * H, 255, 255, 255, 0 } });
+                  out.push_back({ SCE_CTRL_START, IosRect{ W / 2 + 0.03f * H, 0.02f * H, 0.24f * H, 0.09f * H, 255, 255, 255, 0 } });
+              }
+              bool inside(const IosRect& r, float x, float y) { return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h; }
+
+              void handle_event(const SDL_Event& e, float W, float H) {
+                  switch (e.type) {
+                      case SDL_QUIT: quit_flag = true; break;
+                      case SDL_FINGERDOWN: {
+                          Finger f{ e.tfinger.x * W, e.tfinger.y * H, 0, 0, 0 };
+                          f.ox = f.x; f.oy = f.y;
+                          std::vector<std::pair<uint32_t, IosRect>> btns;
+                          layout(W, H, btns);
+                          bool on_button = false;
+                          for (auto& b : btns) if (inside(b.second, f.x, f.y)) on_button = true;
+                          if (!on_button) {
+                              if (f.x < W * 0.42f) f.role = 1;
+                              else if (f.x < W - 0.58f * H && f.y > 0.25f * H) f.role = 2;
+                          }
+                          fingers[e.tfinger.fingerId] = f;
+                          break;
+                      }
+                      case SDL_FINGERMOTION: {
+                          auto it = fingers.find(e.tfinger.fingerId);
+                          if (it != fingers.end()) { it->second.x = e.tfinger.x * W; it->second.y = e.tfinger.y * H; }
+                          break;
+                      }
+                      case SDL_FINGERUP: fingers.erase(e.tfinger.fingerId); break;
+                      default: break;
+                  }
+              }
+          }
+
+          void ios_collect_overlay(std::vector<IosRect>& out, int dw, int dh) {
+              std::lock_guard lock{overlay_mutex};
+              const float sx = dw / overlay_win_w, sy = dh / overlay_win_h;
+              for (IosRect r : overlay_pts) { r.x *= sx; r.y *= sy; r.w *= sx; r.h *= sy; out.push_back(r); }
+          }
+
+          void conker::vita::input_init() { controls::load(); }
+
+          void conker::vita::poll_input() {
+              int ww = 1, wh = 1;
+              SDL_GetWindowSize(g_ios_window, &ww, &wh);
+              const float W = (float)ww, H = (float)wh;
+              SDL_Event e;
+              while (SDL_PollEvent(&e)) handle_event(e, W, H);
+
+              controls::VitaState s{};
+              s.pad.lx = s.pad.ly = s.pad.rx = s.pad.ry = 128;
+              std::vector<std::pair<uint32_t, IosRect>> btns;
+              layout(W, H, btns);
+              std::vector<IosRect> ov;
+              const float radius = 0.16f * H;
+              bool left_active = false, right_active = false;
+              for (auto& kv : fingers) {
+                  const Finger& f = kv.second;
+                  if (f.role == 1 || f.role == 2) {
+                      float dx = (f.x - f.ox) / radius, dy = (f.y - f.oy) / radius;
+                      const float len = std::sqrt(dx * dx + dy * dy);
+                      if (len > 1.0f) { dx /= len; dy /= len; }
+                      const uint8_t ax = (uint8_t)std::lround(128 + dx * 127), ay = (uint8_t)std::lround(128 + dy * 127);
+                      if (f.role == 1) { s.pad.lx = ax; s.pad.ly = ay; left_active = true; }
+                      else { s.pad.rx = ax; s.pad.ry = ay; right_active = true; }
+                      const uint8_t cr = f.role == 1 ? 255 : 255, cg = f.role == 1 ? 255 : 200, cb = f.role == 1 ? 255 : 120;
+                      ov.push_back({ f.ox - radius, f.oy - radius, radius * 2, radius * 2, cr, cg, cb, 30 });
+                      ov.push_back({ f.ox + dx * radius - 0.05f * H, f.oy + dy * radius - 0.05f * H, 0.1f * H, 0.1f * H, cr, cg, cb, 110 });
+                  }
+                  else {
+                      for (auto& b : btns) if (inside(b.second, f.x, f.y)) s.pad.buttons |= b.first;
+                  }
+              }
+              (void)left_active; (void)right_active;
+              for (auto& b : btns) {
+                  IosRect r = b.second;
+                  r.a = (s.pad.buttons & b.first) ? 130 : 55;
+                  ov.push_back(r);
+              }
+              // Menu navigation: the left stick doubles as the D-pad while the menu is open.
+              if (menu::is_open()) {
+                  if (s.pad.ly < 128 - 60) s.pad.buttons |= SCE_CTRL_UP;
+                  if (s.pad.ly > 128 + 60) s.pad.buttons |= SCE_CTRL_DOWN;
+                  if (s.pad.lx < 128 - 60) s.pad.buttons |= SCE_CTRL_LEFT;
+                  if (s.pad.lx > 128 + 60) s.pad.buttons |= SCE_CTRL_RIGHT;
+              }
+              s.pad.buttons |= conker::vita::bench::scripted_vita_buttons();
+              conker::vita::bench::scripted_stick(&s.pad.lx, &s.pad.ly);
+              conker::vita::bench::scripted_right_stick(&s.pad.rx, &s.pad.ry);
+              {
+                  std::lock_guard lock{input_mutex};
+                  state = s;
+              }
+              {
+                  std::lock_guard lock{overlay_mutex};
+                  overlay_pts.swap(ov);
+                  overlay_win_w = W; overlay_win_h = H;
+              }
+              menu::update(s);
+          }
+
+          bool conker::vita::get_input(int controller_num, uint16_t* buttons, float* x, float* y) {
+              *buttons = 0; *x = 0.0f; *y = 0.0f;
+              if (controller_num != 0) return false;
+              controls::VitaState s;
+              {
+                  std::lock_guard lock{input_mutex};
+                  s = state;
+              }
+              const bool combo = (s.pad.buttons & (SCE_CTRL_START | SCE_CTRL_SELECT)) == (SCE_CTRL_START | SCE_CTRL_SELECT);
+              if (!menu::is_open() && !combo) controls::to_n64(controls::current(), s, buttons, x, y);
+              *buttons |= conker::vita::bench::scripted_buttons();
+              return true;
+          }
+
+          void conker::vita::set_rumble(int, bool) {}
+
+          bool conker::vita::quit_combo_held() { return menu::quit_requested() || quit_flag.load(); }
+
+          // ---------------------------------------------------------------- audio
+          namespace {
+              constexpr int out_rate = 48000;
+              constexpr size_t ring_frames = 16384;
+              std::mutex audio_mutex;
+              std::vector<int16_t> ring(ring_frames * 2);
+              size_t ring_read = 0, ring_count = 0;
+              uint32_t in_rate = 32000;
+              double resample_phase = 0.0;
+              int16_t last_l = 0, last_r = 0;
+              uint64_t frames_given = 0, clock_start_us = 0;
+              SDL_AudioDeviceID audio_dev = 0;
+
+              void SDLCALL audio_callback(void*, Uint8* stream, int len) {
+                  int16_t* out = (int16_t*)stream;
+                  const size_t want = (size_t)len / 4;
+                  std::lock_guard lock{audio_mutex};
+                  const size_t frames = std::min(ring_count, want);
+                  for (size_t i = 0; i < frames; i++) {
+                      const size_t idx = (ring_read + i) % ring_frames;
+                      out[i * 2] = ring[idx * 2];
+                      out[i * 2 + 1] = ring[idx * 2 + 1];
+                  }
+                  if (frames < want) std::memset(out + frames * 2, 0, (want - frames) * 4);
+                  ring_read = (ring_read + frames) % ring_frames;
+                  ring_count -= frames;
+              }
+          }
+
+          void conker::vita::audio_init() {
+              SDL_AudioSpec want{}, have{};
+              want.freq = out_rate; want.format = AUDIO_S16SYS; want.channels = 2; want.samples = 1024; want.callback = audio_callback;
+              audio_dev = SDL_OpenAudioDevice(nullptr, 0, &want, &have, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
+              if (!audio_dev) { std::fprintf(stderr, "[audio] open failed: %s\n", SDL_GetError()); return; }
+              if (have.freq != out_rate) std::fprintf(stderr, "[audio] device runs at %d Hz (wanted %d): pitch will be off\n", have.freq, out_rate);
+              SDL_PauseAudioDevice(audio_dev, 0);
+          }
+
+          void conker::vita::audio_shutdown() {
+              if (audio_dev) { SDL_CloseAudioDevice(audio_dev); audio_dev = 0; }
+          }
+
+          void conker::vita::set_frequency(uint32_t frequency) {
+              std::lock_guard lock{audio_mutex};
+              if (frequency > 0) in_rate = frequency;
+              resample_phase = 0.0;
+          }
+
+          void conker::vita::queue_samples(int16_t* samples, size_t sample_count) {
+              // The audio HLE keeps the music apart from the buffer; one output port here, so it goes back in.
+              static std::vector<int16_t> music_samples;
+              if (music_samples.size() < sample_count) music_samples.resize(sample_count);
+              const int16_t* music = music_samples.data();
+              conker::audio_hle::take_music(samples, sample_count, music_samples.data());
+              auto sat = [](int v) { return (int16_t)std::max(-32768, std::min(32767, v)); };
+              std::lock_guard lock{audio_mutex};
+              const double step = (double)in_rate / (double)out_rate;
+              const size_t in_frames = sample_count / 2;
+              for (size_t i = 0; i < in_frames; i++) {
+                  const int16_t l = sat((int)samples[i * 2 + 1] + music[i * 2 + 1]);
+                  const int16_t r = sat((int)samples[i * 2 + 0] + music[i * 2 + 0]);
+                  while (resample_phase < 1.0) {
+                      frames_given++;
+                      if (ring_count >= ring_frames) { last_l = l; last_r = r; return; }
+                      const float t = (float)resample_phase;
+                      const size_t idx = (ring_read + ring_count) % ring_frames;
+                      ring[idx * 2 + 0] = (int16_t)(last_l + (l - last_l) * t);
+                      ring[idx * 2 + 1] = (int16_t)(last_r + (r - last_r) * t);
+                      ring_count++;
+                      resample_phase += step;
+                  }
+                  resample_phase -= 1.0;
+                  last_l = l; last_r = r;
+              }
+          }
+
+          size_t conker::vita::get_frames_remaining() {
+              std::lock_guard lock{audio_mutex};
+              const uint64_t now = sceKernelGetProcessTimeWide();
+              if (clock_start_us == 0) clock_start_us = now;
+              uint64_t played = (now - clock_start_us) * out_rate / 1000000;
+              if (played > frames_given) { clock_start_us = now - frames_given * 1000000 / out_rate; played = frames_given; }
+              const uint64_t pending = frames_given - played;
+              const size_t queued = (size_t)((double)pending * in_rate / out_rate);
+              constexpr size_t one_buffer = 736;
+              return queued > one_buffer ? queued - one_buffer : 0;
+          }
+
+          void conker::vita::show_error(const char* message) {
+              SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Conker", message, g_ios_window);
+          }
+
+
+          // ---- hooks the (newer) Vita sources call
+          extern "C" int conker_vita_core3_mask() { return 0; }
+
+          extern "C" void conker_vita_debug_sticks(uint8_t* out) {
+              std::lock_guard lock{input_mutex};
+              out[0] = state.pad.lx; out[1] = state.pad.ly; out[2] = state.pad.rx; out[3] = state.pad.ry;
+          }
+
+          extern "C" void conker_vita_resumed(uint64_t gap_us) {
+              {
+                  std::lock_guard lock{audio_mutex};
+                  ring_read = 0; ring_count = 0; frames_given = 0; clock_start_us = 0; resample_phase = 0.0;
+              }
+              std::fprintf(stderr, "[ios] resumed after %llu ms stopped\n", (unsigned long long)(gap_us / 1000));
+          }
+
+          namespace conker { bool vita_swap_sticks_now(); }  // controls.cpp
+
+          void conker::vita::controls::camera_stick(float* x, float* y) {
+              *x = 0.0f; *y = 0.0f;
+              if (menu::is_open() || conker::vita_swap_sticks_now()) return;
+              controls::VitaState s;
+              {
+                  std::lock_guard lock{input_mutex};
+                  s = state;
+              }
+              const controls::Config& cfg = controls::current();
+              const bool other_is_right = cfg.stick == controls::StickSource::Left;
+              const auto axis = [](uint8_t v) { return std::max(-1.0f, std::min(1.0f, ((float)v - 128.0f) / 127.0f)); };
+              *x = axis(other_is_right ? s.pad.rx : s.pad.lx);
+              *y = axis(other_is_right ? s.pad.ry : s.pad.ly);
+              if (cfg.invert_other_x) *x = -*x;
+              if (cfg.invert_other_y) *y = -*y;
+          }
+          EOF_CBFD_2
+          mkdir -p ios-legacy/src
+          cat > ios-legacy/src/ios_shims.c <<'EOF_CBFD_3'
+          // POSIX *at() functions that libc++'s <filesystem> uses and that iOS 7's libSystem lacks.
+          // Defining them here makes the linker bind to these instead of to the (missing) dylib symbols.
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <stdarg.h>
+          #include <unistd.h>
+          #include <dirent.h>
+          #include <sys/stat.h>
+
+          int openat(int fd, const char* path, int flags, ...) {
+              mode_t mode = 0;
+              if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap); }
+              if (fd != AT_FDCWD && path[0] != '/') { errno = ENOSYS; return -1; }
+              return open(path, flags, mode);
+          }
+          int unlinkat(int fd, const char* path, int flags) {
+              if (fd != AT_FDCWD && path[0] != '/') { errno = ENOSYS; return -1; }
+              return (flags & AT_REMOVEDIR) ? rmdir(path) : unlink(path);
+          }
+          DIR* fdopendir(int fd) { (void)fd; errno = ENOSYS; return 0; }
+
+          // ARM EABI divmod helpers (no compiler-rt here); only sljit references them. r0 = quotient, r1 = remainder.
+          unsigned long long __aeabi_uidivmod(unsigned n, unsigned d) { unsigned q = d ? n / d : 0, r = d ? n % d : 0; return ((unsigned long long)r << 32) | q; }
+          long long __aeabi_idivmod(int n, int d) { int q = d ? n / d : 0, r = d ? n % d : 0; return ((long long)(unsigned)r << 32) | (unsigned)q; }
+          EOF_CBFD_3
+          mkdir -p ios-legacy/src
+          cat > ios-legacy/src/ios_sljit_wx.h <<'EOF_CBFD_4'
+          // sljit's Apple executable allocator calls this (W^X toggling, arm64 only); a no-op on armv7 iOS 7.
+          // (sljit is only used for mod JIT, which this port doesn't run.)
+          #ifndef SLJIT_UPDATE_WX_FLAGS
+          #define SLJIT_UPDATE_WX_FLAGS(from, to, enable_exec) do { } while (0)
+          #endif
+          EOF_CBFD_4
+          mkdir -p ios-legacy/src
+          cat > ios-legacy/src/main_ios.cpp <<'EOF_CBFD_5'
+          // PS Vita host for Conker's Bad Fur Day (US), recompiled with N64Recomp.
+          //
+          // Boots straight into the game (there's no launcher): the ROM is read from
+          // ux0:data/conker/baserom.us.z64 the first time and then kept by the runtime with
+          // the saves in ux0:data/conker/. Everything printed goes to ux0:data/conker/log.txt.
+          // The menu's Quit game quits.
+
+          #include <atomic>
+          #include <chrono>
+          #include <cerrno>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <cstring>
+          #include <filesystem>
+          #include <string>
+          #include <thread>
+          #include <vector>
+
+          #include <psp2/kernel/clib.h>
+          #include <exception>
+          #include <psp2/kernel/processmgr.h>
+
+          #include "recomp.h"
+          #include "librecomp/game.hpp"
+          #include "librecomp/rsp.hpp"
+          #include "ultramodern/ultramodern.hpp"
+
+          #include "conker.hpp"
+          #include <SDL.h>
+          #include "vita_platform.hpp"
+          #include "vita_renderer.hpp"
+          #include "bench.hpp"
+          #include "audio_hle.hpp"
+          #include "audio_capture.hpp"
+
+          // Memory: the newlib heap gets most of the app's budget (the ROM, RDRAM and the
+          // renderer's buffers come from it); every thread gets a generous stack, since the
+          // recompiled code keeps deep call chains on the host stack.
+          extern "C" {
+              unsigned int _newlib_heap_size_user = 160 * 1024 * 1024;
+              unsigned int _pthread_stack_default_user = 1 * 1024 * 1024;
+              unsigned int sceUserMainThreadStackSize = 4 * 1024 * 1024;
+          }
+
+          extern "C" void recomp_entrypoint(uint8_t* rdram, recomp_context* ctx);
+          RspExitReason conker_audio_ucode(uint8_t* rdram, uint32_t ucode_addr);
+
+          namespace {
+              const std::u8string game_id = u8"conker.n64.us.1.0";
+              const std::filesystem::path data_dir = CONKER_VITA_DATA_DIR;
+
+              std::atomic<uint32_t> vi_count{0};
+              uint8_t* game_rdram = nullptr;
+              std::atomic<uint32_t> audio_tasks{0};
+              void vi_callback() { ++vi_count; }
+
+              // See host/src/main.cpp: Conker runs with Status.FR set.
+              void set_fr_mode(recomp_context* ctx) {
+                  constexpr uint32_t STATUS_FR = 0x04000000;
+                  cop0_status_write(ctx, ctx->status_reg | STATUS_FR);
+              }
+
+              void on_thread_create(uint8_t*, recomp_context* ctx) {
+                  set_fr_mode(ctx);
+              }
+
+              void on_init(uint8_t* rdram, recomp_context* ctx) {
+                  game_rdram = rdram;
+                  set_fr_mode(ctx);
+                  conker::register_tlb_mapped_code();
+                  conker::map_tlb_code_pages(rdram);
+
+                  constexpr int32_t osCicId = 0x80000310;
+                  MEM_W(osCicId, 0) = 6105;
+
+                  constexpr int32_t osRunningThread = 0x8002BE00;
+                  ultramodern::set_running_thread_variable(osRunningThread);
+              }
+
+              // The audio microcode: the HLE (audio_hle.cpp; bit-exact with the recompiled microcode over
+              // 5000 tasks in check mode on a Vita, about 3.7x less CPU). debug_audio_hle holds 0 for the
+              // recompiled microcode, 1 (or nothing) for the HLE, 2 for both, compared, with the
+              // microcode's output used (differences go to the log).
+              int audio_hle_mode = [] {
+                  int n = 1;
+                  if (FILE* f = std::fopen(CONKER_VITA_DATA_DIR "/debug_audio_hle", "r")) {
+                      if (std::fscanf(f, "%d", &n) != 1) n = 1;
+                      std::fclose(f);
+                  }
+                  return n;
+              }();
+
+              // Debugging: debug_dump_audio_task holds N: the N-th audio task's DMEM and RDRAM go
+              // to files before it runs, and RDRAM after.
+              int dump_audio_task = [] {
+                  int n = -1;
+                  if (FILE* f = std::fopen(CONKER_VITA_DATA_DIR "/debug_dump_audio_task", "r")) {
+                      if (std::fscanf(f, "%d", &n) != 1) n = -1;
+                      std::fclose(f);
+                  }
+                  return n;
+              }();
+
+              void dump_file(const char* name, const void* data, size_t size) {
+                  std::string path = std::string(CONKER_VITA_DATA_DIR "/") + name;
+                  if (FILE* f = std::fopen(path.c_str(), "wb")) {
+                      std::fwrite(data, 1, size, f);
+                      std::fclose(f);
+                  }
+              }
+
+              RspExitReason timed_audio_ucode(uint8_t* rdram, uint32_t ucode_addr) {
+                  const uint64_t start = sceKernelGetProcessTimeWide();
+                  static int task_number = 0;
+                  const bool dump = task_number++ == dump_audio_task;
+                  if (dump) {
+                      dump_file("task_dmem.bin", ::dmem, 0x1000);
+                      dump_file("task_rdram_before.bin", rdram, 8 * 1024 * 1024);
+                      char info[64];
+                      int len = std::snprintf(info, sizeof(info), "%08X\n", ucode_addr);
+                      dump_file("task_info.txt", info, (size_t)len);
+                  }
+                  conker::vita::audio_capture::before_task(rdram, ucode_addr);
+                  RspExitReason r = audio_hle_mode == 1 ? conker_audio_hle(rdram, ucode_addr)
+                                  : audio_hle_mode == 2 ? conker_audio_hle_check(rdram, ucode_addr)
+                                  : conker_audio_ucode(rdram, ucode_addr);
+                  conker::vita::audio_capture::after_task(rdram);
+                  if (dump) {
+                      dump_file("task_rdram_after.bin", rdram, 8 * 1024 * 1024);
+                      std::fprintf(stderr, "[vita] dumped audio task %d\n", task_number - 1);
+                  }
+                  conker::vita::bench::on_audio_task((uint32_t)(sceKernelGetProcessTimeWide() - start));
+                  return r;
+              }
+
+              RspUcodeFunc* get_rsp_microcode(const OSTask* task) {
+                  if (task->t.type == M_AUDTASK) {
+                      ++audio_tasks;
+                      return timed_audio_ucode;
+                  }
+                  std::fprintf(stderr, "[vita] no RSP microcode for task type %u\n", (unsigned)task->t.type);
+                  return nullptr;
+              }
+
+              ultramodern::renderer::WindowHandle create_window(void*) {
+                  return ultramodern::renderer::WindowHandle{};
+              }
+
+
+              // Runs on the main thread (librecomp's loop): watches for the quit combo.
+              void update_gfx(void*) {
+                  static auto last = std::chrono::steady_clock::now();
+                  auto now = std::chrono::steady_clock::now();
+                  if (now - last > std::chrono::seconds(3)) {
+                      last = now;
+                      int32_t running_id = -1, running_state = -1, running_pri = -1;
+                      if (game_rdram != nullptr) {
+                          const uint32_t t = *(uint32_t*)(game_rdram + 0x2BE00);
+                          if ((t & 0xFF800000u) == 0x80000000u) {
+                              const uint32_t off = t & 0x7FFFFF;
+                              running_pri = *(int32_t*)(game_rdram + off + 4);
+                              running_state = *(uint16_t*)(game_rdram + ((off + 0x10) ^ 2));
+                              running_id = *(int32_t*)(game_rdram + off + 0x14);
+                          }
+                      }
+                      if (game_rdram != nullptr) {
+                          auto b = [](uint32_t a) { return (unsigned)game_rdram[(a & 0x7FFFFF) ^ 3]; };
+                          auto w = [](uint32_t a) { return *(uint32_t*)(game_rdram + (a & 0x7FFFFF)); };
+                          std::fprintf(stderr, "[vita] sched: A580=%u A581=%u A582=%u A583=%u A584=%u AC6C=%u AC5C=%u B238=%u B239=%u B23A=%u task=%08X\n",
+                              b(0x8003A580), b(0x8003A581), b(0x8003A582), b(0x8003A583), b(0x8003A584), b(0x8002AC6C), b(0x8002AC5C),
+                              b(0x8003B238), b(0x8003B239), b(0x8003B23A), w(0x8002AC50));
+                      }
+                      std::fprintf(stderr, "[vita] heartbeat: %u VIs, %u audio tasks, %u audio frames queued, running thread %d (pri %d, state %d)\n",
+                          vi_count.load(), audio_tasks.load(), (unsigned)conker::vita::get_frames_remaining(), running_id, running_pri, running_state);
+                      char renderer_line[160];
+                      conker::vita::renderer_status(renderer_line, sizeof(renderer_line));
+                      std::fprintf(stderr, "[vita] renderer: %s\n", renderer_line);
+                  }
+                  conker::vita::poll_input();
+                  conker::vita::bench::update();
+                  if (conker::vita::quit_combo_held()) {
+                      ultramodern::quit();
+                  }
+              }
+
+              void message_box(const char* msg) {
+                  std::fprintf(stderr, "[vita] %s\n", msg);
+              }
+
+              void redirect_output() {
+                  std::filesystem::path log_path = data_dir / "log.txt";
+                  // Truncated once, then both streams append, so neither overwrites the other.
+                  if (FILE* f = std::fopen(log_path.c_str(), "w")) {
+                      std::fclose(f);
+                  }
+                  FILE* out = std::freopen(log_path.c_str(), "a", stdout);
+                  int out_errno = errno;
+                  FILE* err = std::freopen(log_path.c_str(), "a", stderr);
+                  std::fprintf(stderr, "[vita] stdout redirect %s (errno %d), stderr %s\n", out ? "ok" : "failed", out_errno, err ? "ok" : "failed");
+                  std::setvbuf(stdout, nullptr, _IONBF, 0);
+                  std::setvbuf(stderr, nullptr, _IONBF, 0);
+              }
+
+              // The ROM, if one was dropped into the data folder. Several names are accepted.
+              std::filesystem::path find_rom() {
+                  static const char* names[] = { "baserom.us.z64", "conker.z64", "Conker's Bad Fur Day (USA).z64", "rom.z64" };
+                  for (const char* name : names) {
+                      std::error_code ec;
+                      std::filesystem::path p = data_dir / name;
+                      if (std::filesystem::is_regular_file(p, ec)) {
+                          return p;
+                      }
+                  }
+                  return {};
+              }
+          }
+
+          ultramodern::input::connected_device_info_t conker::get_connected_device_info(int controller_num) {
+              if (controller_num == 0) {
+                  return { ultramodern::input::Device::Controller, ultramodern::input::Pak::None };
+              }
+              return { ultramodern::input::Device::None, ultramodern::input::Pak::None };
+          }
+
+          const char* conker::rom_error_text(recomp::RomValidationError error) {
+              switch (error) {
+                  case recomp::RomValidationError::FailedToOpen:
+                      return "The file couldn't be opened.";
+                  case recomp::RomValidationError::NotARom:
+                      return "The file isn't an N64 ROM.";
+                  case recomp::RomValidationError::IncorrectRom:
+                      return "This isn't the US version of Conker's Bad Fur Day, the only one supported.";
+                  case recomp::RomValidationError::IncorrectVersion:
+                      return "This is Conker's Bad Fur Day, but not the US version.";
+                  default:
+                      return "The ROM couldn't be loaded.";
+              }
+          }
+
+          namespace {
+              // Uncaught exceptions: say which, where the log (and the emulator's) shows it.
+              void on_terminate() {
+                  const char* what = "unknown";
+                  if (std::exception_ptr current = std::current_exception()) {
+                      try {
+                          std::rethrow_exception(current);
+                      }
+                      catch (const std::exception& e) {
+                          what = e.what();
+                          sceClibPrintf("[vita] uncaught exception: %s\n", what);
+                          std::fprintf(stderr, "[vita] uncaught exception: %s\n", what);
+                      }
+                      catch (...) {
+                          sceClibPrintf("[vita] uncaught exception\n");
+                      }
+                  }
+                  std::abort();
+              }
+          }
+
+          namespace {
+              thread_local int tls_probe = 0;
+          }
+
+          #if defined(CONKER_RSP_TRACE)
+          RspExitReason traced_audio_ucode(uint8_t* rdram, uint32_t ucode_addr);
+          void rsp_trace_write(const char* path);
+
+          // Runs the dumped audio task (debug_dump_audio_task) with the traced microcode.
+          static bool run_rsp_harness() {
+              FILE* flag = std::fopen(CONKER_VITA_DATA_DIR "/debug_rsp_harness", "r");
+              if (!flag) return false;
+              std::fclose(flag);
+              auto load = [](const char* name, void* out, size_t size) {
+                  std::string path = std::string(CONKER_VITA_DATA_DIR "/") + name;
+                  FILE* f = std::fopen(path.c_str(), "rb");
+                  if (f) { std::fread(out, 1, size, f); std::fclose(f); }
+              };
+              uint8_t* rdram = (uint8_t*)calloc(64, 1024 * 1024);
+              load("task_rdram_before.bin", rdram, 8 * 1024 * 1024);
+              load("task_dmem.bin", dmem, 0x1000);
+              uint32_t ucode = 0;
+              if (FILE* f = std::fopen(CONKER_VITA_DATA_DIR "/task_info.txt", "r")) { std::fscanf(f, "%x", &ucode); std::fclose(f); }
+              recomp::rsp::constants_init();
+              RspExitReason r = traced_audio_ucode(rdram, ucode);
+              rsp_trace_write(CONKER_VITA_DATA_DIR "/rsp_trace_vita.bin");
+              if (FILE* f = std::fopen(CONKER_VITA_DATA_DIR "/task_rdram_harness.bin", "wb")) { std::fwrite(rdram, 1, 8 * 1024 * 1024, f); std::fclose(f); }
+              std::fprintf(stderr, "[vita] rsp harness done: exit %d\n", (int)r);
+              return true;
+          }
+          #endif
+
+          // Runs the dumped audio task (debug_dump_audio_task) with the microcode as built, for
+          // comparing its output (task_rdram_native.bin) with the task's (task_rdram_after.bin).
+          static bool run_rsp_native() {
+              FILE* flag = std::fopen(CONKER_VITA_DATA_DIR "/debug_rsp_native", "r");
+              if (!flag) return false;
+              std::fclose(flag);
+              auto load = [](const char* name, void* out, size_t size) {
+                  std::string path = std::string(CONKER_VITA_DATA_DIR "/") + name;
+                  FILE* f = std::fopen(path.c_str(), "rb");
+                  if (f) { std::fread(out, 1, size, f); std::fclose(f); }
+              };
+              uint8_t* rdram = (uint8_t*)calloc(64, 1024 * 1024);
+              load("task_rdram_before.bin", rdram, 8 * 1024 * 1024);
+              load("task_dmem.bin", dmem, 0x1000);
+              uint32_t ucode = 0;
+              if (FILE* f = std::fopen(CONKER_VITA_DATA_DIR "/task_info.txt", "r")) { std::fscanf(f, "%x", &ucode); std::fclose(f); }
+              recomp::rsp::constants_init();
+              const uint64_t t0 = sceKernelGetProcessTimeWide();
+              RspExitReason r = conker_audio_ucode(rdram, ucode);
+              const uint64_t t1 = sceKernelGetProcessTimeWide();
+              std::remove(CONKER_VITA_DATA_DIR "/task_rdram_native.bin");
+              if (FILE* f = std::fopen(CONKER_VITA_DATA_DIR "/task_rdram_native.bin", "wb")) { std::fwrite(rdram, 1, 8 * 1024 * 1024, f); std::fclose(f); }
+              std::fprintf(stderr, "[vita] rsp native run done: exit %d, %llu us\n", (int)r, (unsigned long long)(t1 - t0));
+              return true;
+          }
+
+          extern "C" volatile bool ultramodern_vita_double_draw;
+          extern "C" volatile bool ultramodern_vita_late_signal;
+
+          bool ios_platform_init();
+
+          int main(int argc, char** argv) {
+              if (!ios_platform_init()) return 1;
+              std::set_terminate(on_terminate);
+              sceClibPrintf("[ios] main\n");
+              // Run the CPU, bus and GPU at their highest clocks: the recompiled game and the
+              // RSP audio microcode need every cycle of the Cortex-A9.
+
+
+              std::error_code ec;
+              std::filesystem::create_directories(data_dir, ec);
+              sceClibPrintf("[vita] data dir: %s\n", ec ? ec.message().c_str() : "ok");
+              redirect_output();
+              std::fprintf(stderr, "[vita] Conker's Bad Fur Day: Recompiled, iOS 7 armv7 build, version " CONKER_PORT_VERSION "\n");
+              {
+                  tls_probe = 1;
+                  void* main_addr = &tls_probe;
+                  void* other_addr = nullptr;
+                  int other_value = -1;
+                  std::thread probe([&] { other_addr = &tls_probe; other_value = tls_probe; });
+                  probe.join();
+                  std::fprintf(stderr, "[vita] TLS check: main %p, other thread %p (value there %d)\n", main_addr, other_addr, other_value);
+              }
+
+              {
+                  extern bool ultramodern_early_rsp_completion;
+                  if (FILE* f = std::fopen(CONKER_VITA_DATA_DIR "/debug_no_early_rsp", "r")) {
+                      std::fclose(f);
+                      ultramodern_early_rsp_completion = false;
+                      std::fprintf(stderr, "[vita] RSP tasks complete when they end (debug)\n");
+                  }
+              }
+              {
+                  if (FILE* f = std::fopen(CONKER_VITA_DATA_DIR "/debug_double_draw", "r")) {
+                      std::fclose(f);
+                      ultramodern_vita_double_draw = true;
+                      std::fprintf(stderr, "[vita] every display list drawn twice (debug: the load of 60 fps)\n");
+                  }
+              }
+              if (FILE* f = std::fopen(CONKER_VITA_DATA_DIR "/debug_late_signal", "r")) {
+                  std::fclose(f);
+                  ultramodern_vita_late_signal = true;
+                  std::fprintf(stderr, "[vita] the game hears a list is done when it's read (debug)\n");
+              }
+              conker::vita::bench::init();
+              // The boot picture with the port's version, and the check for a newer release
+              // (vita_bootui.c), before the renderer takes the screen. Not during a bench run.
+              if (run_rsp_native()) {
+                  sceKernelExitProcess(0);
+                  return 0;
+              }
+          #if defined(CONKER_RSP_TRACE)
+              if (run_rsp_harness()) {
+                  sceKernelExitProcess(0);
+                  return 0;
+              }
+          #endif
+              conker::vita::input_init();
+              conker::vita::audio_capture::init();
+              if (audio_hle_mode) std::fprintf(stderr, "[vita] audio: %s\n", audio_hle_mode == 2 ? "HLE checked against the microcode" : "HLE");
+              conker::vita::audio_init();
+
+              recomp::register_config_path(data_dir);
+
+              recomp::GameEntry game{};
+              game.rom_hash = conker::roms::us_rom_hash;
+              game.accept_rom = conker::roms::accept;
+              game.internal_name = "CONKER BFD";
+              game.display_name = "Conker's Bad Fur Day";
+              game.game_id = game_id;
+              game.mod_game_id = "conker";
+              game.save_type = recomp::SaveType::Eep16k;
+              game.is_enabled = true;
+              // Only mods' hooks need the decompressed code, and the Vita build has no code mods:
+              // skip the 64MB copy of the ROM the runtime would make for them.
+              game.has_compressed_code = false;
+              game.decompression_routine = nullptr;
+              game.entrypoint_address = (gpr)(int32_t)0x80001000u;
+              game.entrypoint = recomp_entrypoint;
+              game.on_init_callback = on_init;
+              game.thread_create_callback = on_thread_create;
+              recomp::register_game(game);
+
+              conker::register_overlays();
+              conker::register_mod_exports();
+
+              // The runtime keeps its own copy of the ROM (conker.n64.us.1.0.z64) in the data
+              // folder. Until it has one, a ROM dropped into the folder is validated and stored.
+              recomp::check_all_stored_roms();
+              if (!recomp::is_rom_valid(game_id)) {
+                  std::filesystem::path rom_path = find_rom();
+                  if (rom_path.empty()) {
+                      const char* msg = "No ROM found.\n\nCopy your US Conker's Bad Fur Day ROM (.z64) to\n"
+                          CONKER_VITA_DATA_DIR "/baserom.us.z64\nand start the game again.";
+                      std::fprintf(stderr, "[vita] %s\n", msg);
+                      conker::vita::show_error(msg);
+                      sceKernelExitProcess(0);
+                      return EXIT_FAILURE;
+                  }
+                  std::fprintf(stderr, "[vita] importing %s\n", rom_path.c_str());
+                  recomp::RomValidationError result = recomp::select_rom(rom_path, game_id);
+                  if (result != recomp::RomValidationError::Good) {
+                      std::string msg = std::string(rom_path.c_str()) + ":\n" + conker::rom_error_text(result);
+                      std::fprintf(stderr, "[vita] %s\n", msg.c_str());
+                      conker::vita::show_error(msg.c_str());
+                      sceKernelExitProcess(0);
+                      return EXIT_FAILURE;
+                  }
+                  recomp::check_all_stored_roms();
+              }
+
+              std::vector<char*> runtime_argv{ argv[0], (char*)"--game", (char*)"conker" };
+
+              recomp::Configuration cfg{};
+              cfg.argc = (int)runtime_argv.size();
+              cfg.argv = runtime_argv.data();
+              cfg.project_version = recomp::Version{ 1, 1, 0 };
+              cfg.rsp_callbacks.get_rsp_microcode = get_rsp_microcode;
+              cfg.audio_callbacks = { conker::vita::queue_samples, conker::vita::get_frames_remaining, conker::vita::set_frequency };
+              cfg.renderer_callbacks.create_render_context = conker::vita::create_renderer;
+              cfg.input_callbacks = { conker::vita::poll_input, conker::vita::get_input, conker::vita::set_rumble, conker::get_connected_device_info };
+              cfg.gfx_callbacks = { nullptr, create_window, update_gfx };
+              cfg.events_callbacks = { vi_callback, nullptr };
+              cfg.error_handling_callbacks = { message_box };
+
+              recomp::start(cfg);
+
+              conker::vita::audio_shutdown();
+              std::fprintf(stderr, "[vita] exited\n");
+              sceKernelExitProcess(0);
+              return EXIT_SUCCESS;
+          }
+          EOF_CBFD_5
+          mkdir -p ios-legacy/src
+          cat > ios-legacy/src/gles2_backend.inc <<'EOF_CBFD_6'
+          // The renderer's back for iOS (OpenGL ES 2.0), in place of vita/src/gxm_backend.inc.
+          // Same class name and public API; the front (vita_renderer.cpp) is unchanged.
+          // Differences from the sceGxm back:
+          //  - GL state objects instead of GXM programs; vertices come from client arrays;
+          //  - FBOs = RGBA8 texture + shared depth renderbuffer (by size); scissor is real glScissor;
+          //  - non power-of-two textures with REPEAT/MIRROR are resampled to a power of two
+          //    (ES2 limited-NPOT only allows CLAMP_TO_EDGE);
+          //  - presenting letterboxes into the SDL drawable and draws the touch overlay.
+          #include <OpenGLES/ES2/gl.h>
+          #include <OpenGLES/ES2/glext.h>
+          #include <SDL_syswm.h>
+          #include "ios_platform.hpp"
+
+          #ifndef GL_DEPTH24_STENCIL8_OES
+          #define GL_DEPTH24_STENCIL8_OES 0x88F0
+          #endif
+
+          #define CHK(where) do { if (err_logged < 40) check(where); } while (0)
+
+          class GxmBackend {
+          public:
+              GxmBackend() {
+                  work_sema = sceKernelCreateSema("gl_work", 0, 0, 64, nullptr);
+                  slot_sema = sceKernelCreateSema("gl_slot", 0, 2, 2, nullptr);
+                  expand_sema = sceKernelCreateSema("gl_expand", 0, 0, 64, nullptr);
+                  thread = std::thread([this] { run(); });
+                  for (int i = 0; i < expanders; i++) expand_thread[i] = std::thread([this, i] { run_expander(i); });
+                  while (!ready.load()) sceKernelDelayThread(1000);
+              }
+
+              ~GxmBackend() {
+                  quit = true;
+                  sceKernelSignalSema(expand_sema, expanders);
+                  for (std::thread& t : expand_thread) if (t.joinable()) t.join();
+                  sceKernelDeleteSema(expand_sema);
+                  sceKernelSignalSema(work_sema, 1);
+                  if (thread.joinable()) thread.join();
+                  sceKernelDeleteSema(work_sema);
+                  sceKernelDeleteSema(slot_sema);
+              }
+
+              // ---------------------------------------------------- the front's side
+              void submit(std::unique_ptr<CommandList> list) {
+                  ultramodern_trace("submit", (uint32_t)list->cmds.size());
+                  const uint64_t start = sceKernelGetProcessTimeWide();
+                  const uint32_t stage = g_front_stage.exchange(3);
+                  sceKernelWaitSema(slot_sema, 1, nullptr);
+                  g_front_stage = stage;
+                  {
+                      std::lock_guard lock{mutex};
+                      to_expand.push_back({ next_expand_seq++, std::move(list) });
+                  }
+                  submitted++;
+                  sceKernelSignalSema(expand_sema, 1);
+                  wait_us += (uint32_t)(sceKernelGetProcessTimeWide() - start);
+                  ultramodern_trace("submit end", 0);
+              }
+              std::atomic<uint32_t> wait_us{0}, busy_us{0};
+
+              std::unique_ptr<CommandList> take_list() {
+                  std::lock_guard lock{mutex};
+                  if (!free_lists.empty()) {
+                      std::unique_ptr<CommandList> l = std::move(free_lists.back());
+                      free_lists.pop_back();
+                      return l;
+                  }
+                  auto l = std::make_unique<CommandList>();
+                  l->verts.resize(2048);
+                  l->vin.resize(2048);
+                  l->idx.resize(4096);
+                  l->ctxs.reserve(1024);
+                  l->uvmaps.reserve(512);
+                  l->cmds.reserve(2048);
+                  l->draws.reserve(1024);
+                  return l;
+              }
+
+              void wait_idle() {
+                  while (done.load() != submitted.load()) sceKernelDelayThread(200);
+              }
+              std::atomic<uint32_t> running_cmd{0}, running_cmds{0};
+
+              enum Op { OP_DRAW, OP_VERTS, OP_SWITCH, OP_COPY, OP_READ, OP_UPLOAD, OP_CLEAR, OP_PRESENT, OP_PROGRAM, OP_SCISSOR, OP_WAIT, OP_COUNT };
+              uint32_t op_n[OP_COUNT] = {};
+              uint64_t op_us[OP_COUNT] = {};
+              struct OpTimer {
+                  GxmBackend& b; Op op; uint64_t t0;
+                  OpTimer(GxmBackend& b, Op op) : b(b), op(op), t0(sceKernelGetProcessTimeWide()) { g_back_op = op; }
+                  ~OpTimer() { b.op_n[op]++; b.op_us[op] += sceKernelGetProcessTimeWide() - t0; g_back_op = 99; }
+              };
+              uint32_t lists_run = 0;
+              void log_ops() {
+                  static const char* const names[OP_COUNT] = { "draw", "verts", "fb switch", "copy", "read", "upload", "clear", "present", "program", "scissor", "gpu wait" };
+                  char line[512];
+                  int n = std::snprintf(line, sizeof(line), "[renderer] GLES2 ops (30 lists):");
+                  for (int i = 0; i < OP_COUNT; i++) {
+                      if (op_n[i] == 0) continue;
+                      n += std::snprintf(line + n, sizeof(line) - n, " %s %u/%llums", names[i], op_n[i], (unsigned long long)(op_us[i] / 1000));
+                      if (n >= (int)sizeof(line)) break;
+                  }
+                  const uint32_t el = expand_lists.exchange(0), eu = expand_us.exchange(0);
+                  std::fprintf(stderr, "%s; expander %u lists/%ums; dropped draws %u\n", line, el, eu / 1000, dropped);
+                  std::memset(op_n, 0, sizeof(op_n));
+                  std::memset(op_us, 0, sizeof(op_us));
+              }
+              void debug_finish() {}
+              void probe_water(uint32_t, uint32_t, uint32_t) {}
+              void log_health() {
+                  uint32_t live = 0;
+                  for (const Texture& t : textures) live += t.valid ? 1 : 0;
+                  std::fprintf(stderr, "[gles2] %u textures, %u framebuffers, %u dropped draws\n", live,
+                      (unsigned)std::count_if(fbos.begin(), fbos.end(), [](const Fbo& f) { return f.valid; }), dropped);
+              }
+
+              // ---------------------------------------------------- textures
+              void create_texture(uint32_t id) {
+                  if (id >= textures.size()) textures.resize(id + 256);
+              }
+
+              void delete_texture(uint32_t id) {
+                  if (id >= textures.size() || !textures[id].valid) return;
+                  glDeleteTextures(1, &textures[id].gl);
+                  textures[id] = Texture{};
+                  invalidate_bound();
+              }
+
+              static bool is_pow2(uint32_t v) { return v && (v & (v - 1)) == 0; }
+              static uint32_t next_pow2(uint32_t v) { uint32_t p = 1; while (p < v) p <<= 1; return p; }
+              static GLint wrap_mode(GLenum w) {
+                  return w == GL_REPEAT ? GL_REPEAT : w == GL_MIRRORED_REPEAT ? GL_MIRRORED_REPEAT_OES_ : GL_CLAMP_TO_EDGE;
+              }
+              static constexpr GLint GL_MIRRORED_REPEAT_OES_ = 0x8370;
+
+              void upload_texture(uint32_t id, uint32_t w, uint32_t h, const uint32_t* texels, bool linear, GLenum wrap_s, GLenum wrap_t) {
+                  OpTimer timer(*this, OP_UPLOAD);
+                  create_texture(id);
+                  Texture& t = textures[id];
+                  if (!t.valid) glGenTextures(1, &t.gl);
+                  // ES2 (limited NPOT): only clamp-to-edge works on non power-of-two sizes.
+                  const bool wrap_x = wrap_s != GL_CLAMP_TO_EDGE, wrap_y = wrap_t != GL_CLAMP_TO_EDGE;
+                  uint32_t tw = w, th = h;
+                  if (wrap_x && !is_pow2(w)) tw = next_pow2(w);
+                  if (wrap_y && !is_pow2(h)) th = next_pow2(h);
+                  const uint32_t* src = texels;
+                  if (tw != w || th != h) {
+                      scratch.resize((size_t)tw * th);
+                      for (uint32_t y = 0; y < th; y++) {
+                          const uint32_t sy = (uint32_t)((uint64_t)y * h / th);
+                          for (uint32_t x = 0; x < tw; x++) scratch[(size_t)y * tw + x] = texels[(size_t)sy * w + (uint64_t)x * w / tw];
+                      }
+                      src = scratch.data();
+                  }
+                  glActiveTexture(GL_TEXTURE0);
+                  glBindTexture(GL_TEXTURE_2D, t.gl);
+                  invalidate_bound();
+                  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+                  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, src);
+                  const GLint filter = linear ? GL_LINEAR : GL_NEAREST;
+                  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+                  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+                  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_mode(wrap_s));
+                  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_mode(wrap_t));
+                  t.w = tw; t.h = th;
+                  t.valid = true;
+              }
+
+              // ---------------------------------------------------- framebuffers
+              void create_framebuffer(uint32_t fbo_id, uint32_t tex_id, uint32_t w, uint32_t h, bool with_depth) {
+                  const uint32_t pw = w * render_scale, ph = h * render_scale;
+                  create_texture(tex_id);
+                  Texture& t = textures[tex_id];
+                  if (!t.valid) glGenTextures(1, &t.gl);
+                  glActiveTexture(GL_TEXTURE0);
+                  glBindTexture(GL_TEXTURE_2D, t.gl);
+                  invalidate_bound();
+                  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, pw, ph, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                  t.w = pw; t.h = ph; t.valid = true;
+
+                  if (fbo_id >= fbos.size()) fbos.resize(fbo_id + 64);
+                  Fbo& f = fbos[fbo_id];
+                  if (f.valid) glDeleteFramebuffers(1, &f.gl);
+                  f = Fbo{};
+                  f.w = pw; f.h = ph; f.tex = tex_id; f.has_depth = with_depth;
+                  glGenFramebuffers(1, &f.gl);
+                  glBindFramebuffer(GL_FRAMEBUFFER, f.gl);
+                  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.gl, 0);
+                  if (with_depth) {
+                      const GLuint rb = depth_rb(pw, ph);
+                      glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb);
+                      if (packed_ds) glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rb);
+                  }
+                  const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+                  if (status != GL_FRAMEBUFFER_COMPLETE) std::fprintf(stderr, "[gles2] framebuffer %u incomplete: 0x%x\n", fbo_id, status);
+                  f.valid = status == GL_FRAMEBUFFER_COMPLETE;
+                  std::fprintf(stderr, "[gles2] fbo %u: %ux%u tex %u (gl %u) depth %d -> %s\n", fbo_id, pw, ph, tex_id, t.gl, (int)with_depth, f.valid ? "complete" : "INCOMPLETE");
+                  check("create_framebuffer");
+                  cur_fbo = ~0u;
+                  // GL's clear: black, alpha 1 (and depth 1).
+                  glViewport(0, 0, pw, ph);
+                  glDisable(GL_SCISSOR_TEST);
+                  st.scissor_on = 0;
+                  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                  glDepthMask(GL_TRUE);
+                  st.depth_write = -1; st.color_write = -1;
+                  glClearColor(0, 0, 0, 1);
+                  glClearDepthf(1.0f);
+                  glClear(GL_COLOR_BUFFER_BIT | (with_depth ? GL_DEPTH_BUFFER_BIT : 0));
+              }
+
+              void delete_framebuffer(uint32_t fbo_id) {
+                  if (fbo_id >= fbos.size() || !fbos[fbo_id].valid) return;
+                  glDeleteFramebuffers(1, &fbos[fbo_id].gl);
+                  fbos[fbo_id] = Fbo{};
+                  cur_fbo = ~0u;
+              }
+
+              void bind_framebuffer(uint32_t fbo_id, uint32_t w, uint32_t h) {
+                  (void)w; (void)h;
+                  if (cur_fbo == fbo_id) return;
+                  if (fbo_id == 0 || fbo_id >= fbos.size() || !fbos[fbo_id].valid) return;
+                  OpTimer timer(*this, OP_SWITCH);
+                  const Fbo& f = fbos[fbo_id];
+                  glBindFramebuffer(GL_FRAMEBUFFER, f.gl);
+                  glViewport(0, 0, f.w, f.h);
+                  cur_fbo = fbo_id;
+                  scene_w = f.w; scene_h = f.h;
+                  st.scissor_w = -1;
+              }
+
+              void set_scissor(const int sc[4]) { std::memcpy(scissor, sc, sizeof(scissor)); }
+
+              void clear_color(const float c[4]) {
+                  if (cur_fbo >= fbos.size()) return;
+                  OpTimer timer(*this, OP_CLEAR);
+                  apply_scissor();
+                  set_color_write(true);
+                  glClearColor(c[0], c[1], c[2], c[3]);
+                  glClear(GL_COLOR_BUFFER_BIT);
+              }
+
+              void clear_depth() {
+                  if (cur_fbo >= fbos.size() || !fbos[cur_fbo].has_depth) return;
+                  OpTimer timer(*this, OP_CLEAR);
+                  apply_scissor();
+                  set_depth_write(true);
+                  glClearDepthf(1.0f);
+                  glClear(GL_DEPTH_BUFFER_BIT);
+              }
+
+              void copy_texture(uint32_t src_tex, uint32_t dst_fbo, uint32_t dst_tex, uint32_t w, uint32_t h) {
+                  OpTimer timer(*this, OP_COPY);
+                  if (dst_fbo >= fbos.size() || !fbos[dst_fbo].valid) create_framebuffer(dst_fbo, dst_tex, w, h, false);
+                  bind_framebuffer(dst_fbo, w, h);
+                  if (cur_fbo != dst_fbo) return;
+                  const int full[4] = { 0, 0, (int)scene_w, (int)scene_h };
+                  set_scissor(full);
+                  apply_scissor();
+                  set_state(false, GL_ONE, GL_ZERO, true, false, GL_ALWAYS, false, 0);
+                  use_program(copy_prog);
+                  set_texture(0, src_tex);
+                  draw_quad();
+              }
+
+              void read_framebuffer(uint32_t fbo_id, uint32_t w, uint32_t h, std::vector<uint32_t>& out) {
+                  OpTimer timer(*this, OP_READ);
+                  out.assign((size_t)w * render_scale * h * render_scale, 0);
+                  if (fbo_id >= fbos.size() || !fbos[fbo_id].valid) return;
+                  const Fbo& f = fbos[fbo_id];
+                  glBindFramebuffer(GL_FRAMEBUFFER, f.gl);
+                  cur_fbo = ~0u;
+                  glPixelStorei(GL_PACK_ALIGNMENT, 4);
+                  glReadPixels(0, 0, f.w, f.h, GL_RGBA, GL_UNSIGNED_BYTE, out.data());
+              }
+
+              void create_program(uint32_t id, const std::string& fs) {
+                  OpTimer timer(*this, OP_PROGRAM);
+                  if (id >= programs.size()) programs.resize(id + 64);
+                  programs[id] = Program{};
+                  link_program_counted(programs[id], fs);
+                  check("create_program");
+              }
+
+              // ---------------------------------------------------- drawing
+              void draw(CommandList& list, const DrawCmd& d) {
+                  OpTimer timer(*this, OP_DRAW);
+                  const GLVertex* vsrc;
+                  const uint16_t* isrc;
+                  uint32_t icount;
+                  if (d.deferred) {
+                      vsrc = list.dverts.data() + d.vbase;
+                      isrc = list.didx.data() + d.ibase;
+                      icount = d.icount;
+                  }
+                  else {
+                      if (d.raw) {
+                          OpTimer verts_timer(*this, OP_VERTS);
+                          finish_vertices(list, d);
+                      }
+                      if (d.debug) log_finished(list, d);
+                      vsrc = &list.verts[d.vbase];
+                      isrc = &list.idx[d.ibase];
+                      icount = d.icount;
+                  }
+                  bind_framebuffer(d.fbo, d.fb_w, d.fb_h);
+                  if (cur_fbo != d.fbo || d.program >= programs.size()) {
+                      if (dropped++ < 12) std::fprintf(stderr, "[gles2] drop: fbo %u (bound %u, have %zu, valid %d) program %u of %zu\n", d.fbo, cur_fbo,
+                          fbos.size(), d.fbo < fbos.size() ? (int)fbos[d.fbo].valid : -1, d.program, programs.size());
+                      return;
+                  }
+                  Program& p = programs[d.program];
+                  if (icount == 0) return;   // empty draw: nothing to do (the sceGxm back skips these too)
+                  if (!p.valid) {
+                      if (dropped++ < 12) std::fprintf(stderr, "[gles2] drop: program %u valid=%d icount=%u\n", d.program, (int)p.valid, icount);
+                      return;
+                  }
+                  CHK("start of draw");
+                  set_scissor(d.scissor);
+                  apply_scissor();
+                  CHK("scissor");
+                  // As the sceGxm back: with the depth test "off" an always-passing test still writes.
+                  set_state(d.blend, d.blend_src, d.blend_dst, d.color_write, true,
+                            d.depth_test ? d.depth_func : GL_ALWAYS, d.depth_write, d.decal ? (d.strong_decal ? 2 : 1) : 0);
+                  CHK("state");
+                  use_program(p);
+                  CHK("use_program");
+                  set_uniforms(p, d);
+                  CHK("uniforms");
+                  set_texture(0, d.tex[0]);
+                  set_texture(1, d.tex[1]);
+                  CHK("textures");
+                  set_attribs(vsrc);
+                  CHK("attribs");
+                  glDrawElements(GL_TRIANGLES, icount, GL_UNSIGNED_SHORT, isrc);
+                  CHK("glDrawElements");
+                  if (draws_ok++ < 6) {
+                      std::fprintf(stderr, "[gles2] draw #%u: fbo %u (%ux%u) prog %u(gl %u) tex %u/%u blend %d depth %d/%d idx %u scissor %d,%d,%d,%d\n", draws_ok, d.fbo,
+                          scene_w, scene_h, d.program, p.prog, d.tex[0], d.tex[1], (int)d.blend, (int)d.depth_test, (int)d.depth_write, icount,
+                          scissor[0], scissor[1], scissor[2], scissor[3]);
+                      check("first draws");
+                  }
+                  else if (draws_ok % 20000 == 0) check("draw");
+              }
+
+              void present(uint32_t source_tex, const float uv[4], const std::vector<uint32_t>* cpu_frame, uint32_t cpu_w, uint32_t cpu_h,
+                           float aspect, const std::vector<GLVertex>& menu) {
+                  OpTimer timer(*this, OP_PRESENT);
+                  if (cpu_frame != nullptr) upload_texture(TEX_CPU_FRAME, cpu_w, cpu_h, cpu_frame->data(), true, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+                  int W = 0, H = 0;
+                  SDL_GL_GetDrawableSize(g_ios_window, &W, &H);
+                  if (W <= 0 || H <= 0) { W = screen_width; H = screen_height; }
+                  {   // SDL may have rebuilt its framebuffer (layout, rotation): ask again.
+                      SDL_SysWMinfo wm;
+                      SDL_VERSION(&wm.version);
+                      if (SDL_GetWindowWMInfo(g_ios_window, &wm) && wm.subsystem == SDL_SYSWM_UIKIT && wm.info.uikit.framebuffer) default_fbo = wm.info.uikit.framebuffer;
+                  }
+                  glBindFramebuffer(GL_FRAMEBUFFER, default_fbo);
+                  GLint view_rb = 0;
+                  {
+                      // The size that counts is the one of the colour renderbuffer SDL made: use it for the viewport.
+                      GLint rb = 0, rw = 0, rh = 0;
+                      glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &rb);
+                      if (rb) {
+                          GLint old = 0;
+                          glGetIntegerv(GL_RENDERBUFFER_BINDING, &old);
+                          glBindRenderbuffer(GL_RENDERBUFFER, rb);
+                          glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &rw);
+                          glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &rh);
+                          glBindRenderbuffer(GL_RENDERBUFFER, old);
+                          view_rb = rb;
+                      }
+                      if (presents < 12 && (rw != W || rh != H)) std::fprintf(stderr, "[gles2] drawable %dx%d but the colour renderbuffer %d is %dx%d: using the latter\n", W, H, rb, rw, rh);
+                      if (rw > 0 && rh > 0) { W = rw; H = rh; }
+                  }
+                  cur_fbo = ~0u;
+                  st.scissor_w = -1;
+                  glViewport(0, 0, W, H);
+                  const int full[4] = { 0, 0, W, H };
+                  set_scissor(full);
+                  apply_scissor_raw(W, H);
+                  set_state(false, GL_ONE, GL_ZERO, true, false, GL_ALWAYS, false, 0);
+                  glClearColor(0, 0, 0, 1);
+                  glClear(GL_COLOR_BUFFER_BIT);
+
+                  const bool diag = presents < 12 || presents % 300 == 0;
+                  presents++;
+                  if (diag) {
+                      uint32_t src_px = 0, src_gl = 0, src_w = 0, src_h = 0, src_fbo = 0;
+                      if (source_tex < textures.size() && textures[source_tex].valid) {
+                          src_gl = textures[source_tex].gl; src_w = textures[source_tex].w; src_h = textures[source_tex].h;
+                          for (uint32_t i = 0; i < fbos.size(); i++) if (fbos[i].valid && fbos[i].tex == source_tex) {
+                              src_fbo = i;
+                              glBindFramebuffer(GL_FRAMEBUFFER, fbos[i].gl);
+                              src_px = pixel_at(fbos[i].w / 2, fbos[i].h / 2);
+                              glBindFramebuffer(GL_FRAMEBUFFER, default_fbo);
+                              break;
+                          }
+                      }
+                      std::fprintf(stderr, "[gles2] present #%u: drawable %dx%d aspect %.3f source_tex %u (gl %u, %ux%u, fbo %u) centre pixel of source %08X, uv %.2f %.2f %.2f %.2f, draws ok %u dropped %u\n",
+                          presents, W, H, aspect, source_tex, src_gl, src_w, src_h, src_fbo, src_px, uv[0], uv[1], uv[2], uv[3], draws_ok, dropped);
+                      check("present begin");
+                  }
+                  // The game's picture, as large as fits at its aspect.
+                  float bw = (float)W, bh = (float)H;
+                  if (bw / bh > aspect) bw = bh * aspect; else bh = bw / aspect;
+                  if (source_tex != 0) {
+                      const float x0 = -bw / W, x1 = bw / W, y0 = -bh / H, y1 = bh / H;
+                      const float u0 = uv[0], v0 = uv[1], u1 = uv[2], v1 = uv[3];
+                      const GLVertex quad[4] = {
+                          { x0, y1, 0, 1, {255, 255, 255, 255}, u0, v1, 0, 0 },
+                          { x1, y1, 0, 1, {255, 255, 255, 255}, u1, v1, 0, 0 },
+                          { x0, y0, 0, 1, {255, 255, 255, 255}, u0, v0, 0, 0 },
+                          { x1, y0, 0, 1, {255, 255, 255, 255}, u1, v0, 0, 0 },
+                      };
+                      use_program(present_prog);
+                      set_texture(0, source_tex);
+                      set_attribs(quad);
+                      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                  }
+                  if (!menu.empty()) {
+                      // The menu is laid out for the Vita's 960x544: the largest such box in the middle.
+                      float mw = (float)W, mh = (float)H;
+                      const float ma = (float)screen_width / (float)screen_height;
+                      if (mw / mh > ma) mw = mh * ma; else mh = mw / ma;
+                      glViewport((int)((W - mw) * 0.5f), (int)((H - mh) * 0.5f), (int)mw, (int)mh);
+                      set_state(true, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, true, false, GL_ALWAYS, false, 0);
+                      use_program(ui_prog);
+                      set_texture(0, TEX_FONT);
+                      set_attribs(menu.data());
+                      glDrawArrays(GL_TRIANGLES, 0, (GLsizei)std::min<size_t>(menu.size(), 65535));
+                      glViewport(0, 0, W, H);
+                  }
+                  // Diagnostic marker for the first minutes: a magenta square (top left) and a cyan one (top right)
+                  // straight into the default framebuffer. If they are on screen, presenting works.
+                  if (presents < 1800) {
+                      const float mw = 120.0f / W * 2, mh = 120.0f / H * 2;
+                      auto V = [&](float x, float y, uint8_t r, uint8_t g, uint8_t b) { GLVertex v{}; v.x = x; v.y = y; v.w = 1; v.color[0] = r; v.color[1] = g; v.color[2] = b; v.color[3] = 255; v.u0 = v.v0 = 0.5f; return v; };
+                      GLVertex mk[12] = {
+                          V(-1, 1, 255, 0, 255), V(-1 + mw, 1, 255, 0, 255), V(-1, 1 - mh, 255, 0, 255),
+                          V(-1 + mw, 1, 255, 0, 255), V(-1 + mw, 1 - mh, 255, 0, 255), V(-1, 1 - mh, 255, 0, 255),
+                          V(1 - mw, 1, 0, 255, 255), V(1, 1, 0, 255, 255), V(1 - mw, 1 - mh, 0, 255, 255),
+                          V(1, 1, 0, 255, 255), V(1, 1 - mh, 0, 255, 255), V(1 - mw, 1 - mh, 0, 255, 255) };
+                      set_state(false, GL_ONE, GL_ZERO, true, false, GL_ALWAYS, false, 0);
+                      use_program(ui_prog);
+                      set_texture(0, TEX_WHITE);
+                      set_attribs(mk);
+                      glDrawArrays(GL_TRIANGLES, 0, 12);
+                  }
+                  // The touch controls.
+                  overlay.clear();
+                  ios_collect_overlay(overlay, W, H);
+                  if (!overlay.empty()) {
+                      ovl_verts.clear();
+                      for (const IosRect& r : overlay) {
+                          const float x0 = r.x / W * 2 - 1, x1 = (r.x + r.w) / W * 2 - 1;
+                          const float y0 = 1 - r.y / H * 2, y1 = 1 - (r.y + r.h) / H * 2;
+                          const uint8_t c[4] = { r.r, r.g, r.b, r.a };
+                          auto V = [&](float x, float y) { GLVertex v{}; v.x = x; v.y = y; v.w = 1; std::memcpy(v.color, c, 4); v.u0 = 0.5f; v.v0 = 0.5f; return v; };
+                          ovl_verts.push_back(V(x0, y0)); ovl_verts.push_back(V(x1, y0)); ovl_verts.push_back(V(x0, y1));
+                          ovl_verts.push_back(V(x1, y0)); ovl_verts.push_back(V(x1, y1)); ovl_verts.push_back(V(x0, y1));
+                      }
+                      set_state(true, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, true, false, GL_ALWAYS, false, 0);
+                      use_program(ui_prog);
+                      set_texture(0, TEX_WHITE);
+                      set_attribs(ovl_verts.data());
+                      glDrawArrays(GL_TRIANGLES, 0, (GLsizei)ovl_verts.size());
+                  }
+                  if (diag) {
+                      const GLenum fb = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+                      std::fprintf(stderr, "[gles2] present #%u: default fbo %u status 0x%x, centre pixel before swap %08X, box %.0fx%.0f\n", presents, default_fbo, fb,
+                          pixel_at(W / 2, H / 2), bw, bh);
+                      check("present end");
+                  }
+                  // The default framebuffer's colour renderbuffer must be bound for the swap (SDL presents it).
+                  if (diag) {
+                      std::fprintf(stderr, "[gles2] present #%u: swapping (current window %p, context %p, ours %p/%p)\n", presents, (void*)SDL_GL_GetCurrentWindow(),
+                          (void*)SDL_GL_GetCurrentContext(), (void*)g_ios_window, (void*)g_ios_gl);
+                  }
+                  // SDL's swap presents whichever renderbuffer is bound (it assumes its own): ours were bound for
+                  // depth storage, which is what made the screen black and the swap fail with 0x502.
+                  if (view_rb) glBindRenderbuffer(GL_RENDERBUFFER, view_rb);
+                  SDL_GL_SwapWindow(g_ios_window);
+                  if (diag) {
+                      const char* err = SDL_GetError();
+                      std::fprintf(stderr, "[gles2] present #%u: swapped (SDL error: '%s')\n", presents, err ? err : "");
+                      check("swap");
+                  }
+                  frames_shown++;
+              }
+              static std::atomic<uint32_t> frames_shown;
+
+          private:
+              // ---------------------------------------------------- objects
+              struct Texture { GLuint gl = 0; uint32_t w = 0, h = 0; bool valid = false; };
+              struct Fbo { GLuint gl = 0; uint32_t w = 0, h = 0, tex = 0; bool valid = false, has_depth = false; };
+              struct Program {
+                  bool valid = false;
+                  GLuint prog = 0;
+                  GLint u_prim = -1, u_env = -1, u_fog = -1, u_blend = -1, u_fill = -1, u_primlod = -1, u_convert = -1, u_texi = -1;
+              };
+              std::vector<Texture> textures;
+              std::vector<Fbo> fbos;
+              std::vector<Program> programs;
+              Program present_prog, copy_prog, ui_prog, fill_prog;
+              std::map<uint64_t, GLuint> depth_rbs;
+              std::vector<uint32_t> scratch;
+              std::vector<IosRect> overlay;
+              std::vector<GLVertex> ovl_verts;
+              GLuint vertex_shader = 0;
+              GLuint default_fbo = 0;
+              bool packed_ds = false;
+              uint32_t cur_fbo = ~0u, scene_w = 0, scene_h = 0, dropped = 0, gl_errors = 0;
+              int scissor[4] = {0, 0, 0, 0};
+              struct {
+                  int blend = -1, src = -1, dst = -1, color_write = -1, depth_test = -1, depth_func = -1, depth_write = -1, bias = -1;
+                  int scissor_on = -1, scissor_w = -1, sx = 0, sy = 0, sw = 0, sh = 0;
+                  GLuint prog = 0;
+                  GLuint bound[2] = {~0u, ~0u};
+                  bool uniforms = false;
+                  float prim[4], env[4], fog[4], blend_c[4], fill[4], primlod, convert[2], texi[2];
+              } st;
+
+              // Diagnostics: GL errors with a label, and a pixel read back, to find where the picture is lost.
+              uint32_t err_logged = 0;
+              void check(const char* where) {
+                  for (int i = 0; i < 4; i++) {
+                      const GLenum e = glGetError();
+                      if (e == GL_NO_ERROR) return;
+                      if (err_logged++ < 40) std::fprintf(stderr, "[gles2] GL error 0x%x at %s\n", e, where);
+                  }
+              }
+              uint32_t pixel_at(int x, int y) {
+                  uint32_t px = 0xDEADBEEF;
+                  glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &px);
+                  return px;
+              }
+              uint32_t draws_ok = 0, presents = 0, programs_ok = 0, programs_bad = 0;
+
+              void invalidate_bound() { st.bound[0] = st.bound[1] = ~0u; }
+
+              GLuint depth_rb(uint32_t w, uint32_t h) {
+                  const uint64_t key = ((uint64_t)w << 32) | h;
+                  auto it = depth_rbs.find(key);
+                  if (it != depth_rbs.end()) return it->second;
+                  GLuint rb = 0;
+                  glGenRenderbuffers(1, &rb);
+                  glBindRenderbuffer(GL_RENDERBUFFER, rb);
+                  glRenderbufferStorage(GL_RENDERBUFFER, packed_ds ? GL_DEPTH24_STENCIL8_OES : GL_DEPTH_COMPONENT16, w, h);
+                  depth_rbs[key] = rb;
+                  return rb;
+              }
+
+              void set_color_write(bool on) {
+                  if (st.color_write == (int)on) return;
+                  glColorMask(on, on, on, on);
+                  st.color_write = on;
+              }
+              void set_depth_write(bool on) {
+                  if (st.depth_write == (int)on) return;
+                  glDepthMask(on ? GL_TRUE : GL_FALSE);
+                  st.depth_write = on;
+              }
+              void set_state(bool blend, GLenum src, GLenum dst, bool color_write, bool depth, GLenum func, bool write, int bias) {
+                  if (st.blend != (int)blend) { if (blend) glEnable(GL_BLEND); else glDisable(GL_BLEND); st.blend = blend; }
+                  if (blend && (st.src != (int)src || st.dst != (int)dst)) { glBlendFunc(src, dst); st.src = src; st.dst = dst; }
+                  set_color_write(color_write);
+                  if (st.depth_test != (int)depth) { if (depth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST); st.depth_test = depth; }
+                  if (depth) {
+                      if (st.depth_func != (int)func) { glDepthFunc(func); st.depth_func = func; }
+                      set_depth_write(write);
+                  }
+                  if (st.bias != bias) {
+                      if (bias) { glEnable(GL_POLYGON_OFFSET_FILL); glPolygonOffset(bias == 2 ? -8.0f : -1.0f, bias == 2 ? -64.0f : -2.0f); }
+                      else glDisable(GL_POLYGON_OFFSET_FILL);
+                      st.bias = bias;
+                  }
+              }
+
+              void apply_scissor_raw(int w, int h) {
+                  const int x0 = std::max(scissor[0], 0), y0 = std::max(scissor[1], 0);
+                  const int x1 = std::min(scissor[0] + scissor[2], w), y1 = std::min(scissor[1] + scissor[3], h);
+                  const int sw = std::max(x1 - x0, 0), sh = std::max(y1 - y0, 0);
+                  if (st.scissor_on != 1) { glEnable(GL_SCISSOR_TEST); st.scissor_on = 1; st.scissor_w = -1; }
+                  if (st.scissor_w == sw && st.sx == x0 && st.sy == y0 && st.sh == sh) return;
+                  glScissor(x0, y0, sw, sh);
+                  st.sx = x0; st.sy = y0; st.sw = sw; st.scissor_w = sw; st.sh = sh;
+              }
+              void apply_scissor() { apply_scissor_raw((int)scene_w, (int)scene_h); }
+
+              void set_texture(int unit, uint32_t id) {
+                  if (id >= textures.size() || !textures[id].valid) id = TEX_WHITE;
+                  const GLuint gl = textures[id].gl;
+                  if (st.bound[unit] == gl) return;
+                  glActiveTexture(GL_TEXTURE0 + unit);
+                  glBindTexture(GL_TEXTURE_2D, gl);
+                  st.bound[unit] = gl;
+              }
+
+              void use_program(const Program& p) {
+                  if (st.prog == p.prog) return;
+                  glUseProgram(p.prog);
+                  st.prog = p.prog;
+                  st.uniforms = false;
+              }
+
+              void set_uniforms(const Program& p, const DrawCmd& d) {
+                  if (st.uniforms && std::memcmp(st.prim, d.prim, 16) == 0 && std::memcmp(st.env, d.env, 16) == 0 &&
+                      std::memcmp(st.fog, d.fog, 16) == 0 && std::memcmp(st.blend_c, d.blendc, 16) == 0 &&
+                      std::memcmp(st.fill, d.fill, 16) == 0 && st.primlod == d.primlod &&
+                      std::memcmp(st.convert, d.convert, 8) == 0 && std::memcmp(st.texi, d.tex_intensity, 8) == 0) return;
+                  if (p.u_prim >= 0) glUniform4fv(p.u_prim, 1, d.prim);
+                  if (p.u_env >= 0) glUniform4fv(p.u_env, 1, d.env);
+                  if (p.u_fog >= 0) glUniform4fv(p.u_fog, 1, d.fog);
+                  if (p.u_blend >= 0) glUniform4fv(p.u_blend, 1, d.blendc);
+                  if (p.u_fill >= 0) glUniform4fv(p.u_fill, 1, d.fill);
+                  if (p.u_primlod >= 0) glUniform1f(p.u_primlod, d.primlod);
+                  if (p.u_convert >= 0) glUniform2fv(p.u_convert, 1, d.convert);
+                  if (p.u_texi >= 0) glUniform2fv(p.u_texi, 1, d.tex_intensity);
+                  std::memcpy(st.prim, d.prim, 16); std::memcpy(st.env, d.env, 16); std::memcpy(st.fog, d.fog, 16);
+                  std::memcpy(st.blend_c, d.blendc, 16); std::memcpy(st.fill, d.fill, 16);
+                  st.primlod = d.primlod; std::memcpy(st.convert, d.convert, 8); std::memcpy(st.texi, d.tex_intensity, 8);
+                  st.uniforms = true;
+              }
+
+              void set_attribs(const GLVertex* v) {
+                  glBindBuffer(GL_ARRAY_BUFFER, 0);
+                  glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(GLVertex), (const char*)v + offsetof(GLVertex, x));
+                  glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(GLVertex), (const char*)v + offsetof(GLVertex, color));
+                  glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(GLVertex), (const char*)v + offsetof(GLVertex, u0));
+              }
+
+              void draw_quad() {
+                  static const GLVertex quad[4] = {
+                      { -1, 1, 0, 1, {255, 255, 255, 255}, 0, 1, 0, 0 },
+                      { 1, 1, 0, 1, {255, 255, 255, 255}, 1, 1, 0, 0 },
+                      { -1, -1, 0, 1, {255, 255, 255, 255}, 0, 0, 0, 0 },
+                      { 1, -1, 0, 1, {255, 255, 255, 255}, 1, 0, 0, 0 },
+                  };
+                  set_attribs(quad);
+                  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+              }
+
+              // ---------------------------------------------------- shaders
+              static GLuint compile_shader(GLenum type, const std::string& src, const char* what) {
+                  GLuint s = glCreateShader(type);
+                  const char* p = src.c_str();
+                  glShaderSource(s, 1, &p, nullptr);
+                  glCompileShader(s);
+                  GLint ok = 0;
+                  glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+                  if (!ok) {
+                      char log[1024] = {};
+                      glGetShaderInfoLog(s, sizeof(log) - 1, nullptr, log);
+                      std::fprintf(stderr, "[gles2] %s shader failed: %s\n--- source ---\n%s\n--- end ---\n", what, log, src.c_str());
+                      glDeleteShader(s);
+                      return 0;
+                  }
+                  return s;
+              }
+
+              bool link_program(Program& p, const std::string& fs_body) {
+                  static const char* const prefix =
+                      "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n";
+                  const GLuint fs = compile_shader(GL_FRAGMENT_SHADER, std::string(prefix) + fs_body, "fragment");
+                  if (!fs) return false;
+                  p.prog = glCreateProgram();
+                  glAttachShader(p.prog, vertex_shader);
+                  glAttachShader(p.prog, fs);
+                  glBindAttribLocation(p.prog, 0, "aPos");
+                  glBindAttribLocation(p.prog, 1, "aColor");
+                  glBindAttribLocation(p.prog, 2, "aUV");
+                  glLinkProgram(p.prog);
+                  glDeleteShader(fs);
+                  GLint ok = 0;
+                  glGetProgramiv(p.prog, GL_LINK_STATUS, &ok);
+                  if (!ok) {
+                      char log[1024] = {};
+                      glGetProgramInfoLog(p.prog, sizeof(log) - 1, nullptr, log);
+                      std::fprintf(stderr, "[gles2] link failed: %s\n", log);
+                      glDeleteProgram(p.prog);
+                      p = Program{};
+                      return false;
+                  }
+                  glUseProgram(p.prog);
+                  st.prog = p.prog;
+                  const GLint t0 = glGetUniformLocation(p.prog, "uTex0"), t1 = glGetUniformLocation(p.prog, "uTex1");
+                  if (t0 >= 0) glUniform1i(t0, 0);
+                  if (t1 >= 0) glUniform1i(t1, 1);
+                  p.u_prim = glGetUniformLocation(p.prog, "uPrim");
+                  p.u_env = glGetUniformLocation(p.prog, "uEnv");
+                  p.u_fog = glGetUniformLocation(p.prog, "uFog");
+                  p.u_blend = glGetUniformLocation(p.prog, "uBlend");
+                  p.u_fill = glGetUniformLocation(p.prog, "uFill");
+                  p.u_primlod = glGetUniformLocation(p.prog, "uPrimLod");
+                  p.u_convert = glGetUniformLocation(p.prog, "uConvert");
+                  p.u_texi = glGetUniformLocation(p.prog, "uTexI");
+                  st.uniforms = false;
+                  p.valid = true;
+                  return true;
+              }
+              bool link_program_counted(Program& p, const std::string& fs) {
+                  const bool ok = link_program(p, fs);
+                  (ok ? programs_ok : programs_bad)++;
+                  if (programs_ok + programs_bad <= 8 || !ok) std::fprintf(stderr, "[gles2] program #%u %s (ok %u, bad %u)\n", programs_ok + programs_bad, ok ? "linked" : "FAILED", programs_ok, programs_bad);
+                  return ok;
+              }
+
+              // ---------------------------------------------------- threads (as the sceGxm back)
+              struct ToExpand { uint32_t seq; std::unique_ptr<CommandList> list; };
+              std::deque<ToExpand> to_expand;
+              uint32_t next_expand_seq = 0, next_pending_seq = 0;
+              std::map<uint32_t, std::unique_ptr<CommandList>> expanded;
+              std::atomic<uint32_t> expand_us{0}, expand_lists{0};
+              std::thread thread;
+              std::mutex mutex;
+              SceUID work_sema = -1, slot_sema = -1, expand_sema = -1;
+              std::atomic<bool> ready{false}, quit{false};
+              std::deque<std::unique_ptr<CommandList>> pending;
+              std::vector<std::unique_ptr<CommandList>> free_lists;
+              std::atomic<uint64_t> submitted{0}, done{0};
+              static constexpr int expanders = 2;
+              ExpandScratch expand[expanders];
+              std::thread expand_thread[expanders];
+
+              void run_expander(int which) {
+                  conker_vita_register_thread(which == 0 ? "expander" : "expander2");
+                  ExpandScratch& x = expand[which];
+                  for (;;) {
+                      sceKernelWaitSema(expand_sema, 1, nullptr);
+                      ToExpand job;
+                      {
+                          std::lock_guard lock{mutex};
+                          if (to_expand.empty()) {
+                              if (quit) return;
+                              continue;
+                          }
+                          job = std::move(to_expand.front());
+                          to_expand.pop_front();
+                      }
+                      CommandList& list = *job.list;
+                      const uint64_t start = sceKernelGetProcessTimeWide();
+                      ultramodern_trace("exp start", (uint32_t)list.tris.size());
+                      x.verts.swap(list.dverts);
+                      x.idx.swap(list.didx);
+                      x.nv = x.ni = 0;
+                      for (DrawCmd& d : list.draws) {
+                          if (d.deferred) {
+                              expand_triangles(list, d, x);
+                              if (d.debug) log_expanded(list, d, x, (uint32_t)(&d - list.draws.data()));
+                          }
+                      }
+                      x.verts.swap(list.dverts);
+                      x.idx.swap(list.didx);
+                      ultramodern_trace("exp end", 0);
+                      expand_us += (uint32_t)(sceKernelGetProcessTimeWide() - start);
+                      expand_lists++;
+                      int ready_n = 0;
+                      {
+                          std::lock_guard lock{mutex};
+                          expanded.emplace(job.seq, std::move(job.list));
+                          for (auto it = expanded.find(next_pending_seq); it != expanded.end(); it = expanded.find(next_pending_seq)) {
+                              pending.push_back(std::move(it->second));
+                              expanded.erase(it);
+                              next_pending_seq++;
+                              ready_n++;
+                          }
+                      }
+                      if (ready_n) sceKernelSignalSema(work_sema, ready_n);
+                  }
+              }
+
+              void run() {
+                  conker_vita_register_thread("gpu");
+                  init();
+                  ready = true;
+                  for (;;) {
+                      sceKernelWaitSema(work_sema, 1, nullptr);
+                      std::unique_ptr<CommandList> list;
+                      {
+                          std::lock_guard lock{mutex};
+                          if (pending.empty()) {
+                              if (quit) { SDL_GL_MakeCurrent(g_ios_window, nullptr); return; }
+                              continue;
+                          }
+                          list = std::move(pending.front());
+                          pending.pop_front();
+                      }
+                      sceKernelSignalSema(slot_sema, 1);
+                      // iOS kills apps that use GL in the background.
+                      while (g_ios_background.load() && !quit.load()) sceKernelDelayThread(50000);
+                      const uint64_t start = sceKernelGetProcessTimeWide();
+                      ultramodern_trace("gl list", (uint32_t)list->cmds.size());
+                      running_cmds = (uint32_t)list->cmds.size();
+                      for (uint32_t i = 0; i < list->cmds.size(); i++) {
+                          running_cmd = i;
+                          list->cmds[i](*this, *list);
+                      }
+                      busy_us += (uint32_t)(sceKernelGetProcessTimeWide() - start);
+                      g_back_busy_total_us += sceKernelGetProcessTimeWide() - start;
+                      if (++lists_run % 30 == 0) log_ops();
+                      ultramodern_trace("gl list end", 0);
+                      list->reset();
+                      {
+                          std::lock_guard lock{mutex};
+                          free_lists.push_back(std::move(list));
+                      }
+                      done++;
+                      g_back_lists++;
+                  }
+              }
+
+              void init() {
+                  if (SDL_GL_MakeCurrent(g_ios_window, g_ios_gl) != 0)
+                      std::fprintf(stderr, "[gles2] MakeCurrent: %s\n", SDL_GetError());
+                  SDL_GL_SetSwapInterval(1);
+                  SDL_SysWMinfo wm;
+                  SDL_VERSION(&wm.version);
+                  default_fbo = 0;
+                  if (SDL_GetWindowWMInfo(g_ios_window, &wm) && wm.subsystem == SDL_SYSWM_UIKIT) default_fbo = wm.info.uikit.framebuffer;
+                  const char* ext = (const char*)glGetString(GL_EXTENSIONS);
+                  packed_ds = ext && std::strstr(ext, "GL_OES_packed_depth_stencil") != nullptr;
+                  std::fprintf(stderr, "[gles2] %s | %s | packed_ds=%d default_fbo=%u\n", (const char*)glGetString(GL_RENDERER),
+                      (const char*)glGetString(GL_VERSION), (int)packed_ds, default_fbo);
+
+                  {
+                      GLint tex_size = 0, vv = 0, fv = 0, fbb = 0, rbb = 0;
+                      glGetIntegerv(GL_MAX_TEXTURE_SIZE, &tex_size);
+                      glGetIntegerv(GL_MAX_VARYING_VECTORS, &vv);
+                      glGetIntegerv(GL_MAX_FRAGMENT_UNIFORM_VECTORS, &fv);
+                      glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbb);
+                      glGetIntegerv(GL_RENDERBUFFER_BINDING, &rbb);
+                      GLint range[2] = {0, 0}, prec = 0;
+                      glGetShaderPrecisionFormat(GL_FRAGMENT_SHADER, GL_HIGH_FLOAT, range, &prec);
+                      int dw = 0, dh = 0, ww = 0, wh = 0;
+                      SDL_GL_GetDrawableSize(g_ios_window, &dw, &dh);
+                      SDL_GetWindowSize(g_ios_window, &ww, &wh);
+                      std::fprintf(stderr, "[gles2] max tex %d, varyings %d, frag uniforms %d, highp frag range %d/%d prec %d, bound fbo %d rb %d, drawable %dx%d window %dx%d\n",
+                          tex_size, vv, fv, range[0], range[1], prec, fbb, rbb, dw, dh, ww, wh);
+                      std::fprintf(stderr, "[gles2] extensions: %s\n", ext ? ext : "(none)");
+                      check("init info");
+                  }
+                  glEnableVertexAttribArray(0);
+                  glEnableVertexAttribArray(1);
+                  glEnableVertexAttribArray(2);
+                  glDisable(GL_CULL_FACE);
+                  glDisable(GL_DITHER);
+
+                  vertex_shader = compile_shader(GL_VERTEX_SHADER,
+                      "attribute vec4 aPos;\nattribute vec4 aColor;\nattribute vec4 aUV;\n"
+                      "varying vec4 vColor;\nvarying vec4 vUV;\n"
+                      "void main() { gl_Position = aPos; vColor = aColor; vUV = aUV; }\n", "vertex");
+                  link_program_counted(present_prog,
+                      "uniform sampler2D uTex0;\nvarying vec4 vColor;\nvarying vec4 vUV;\n"
+                      "void main() { gl_FragColor = vec4(texture2D(uTex0, vUV.xy).rgb, 1.0); }\n");
+                  link_program_counted(copy_prog,
+                      "uniform sampler2D uTex0;\nvarying vec4 vColor;\nvarying vec4 vUV;\n"
+                      "void main() { gl_FragColor = texture2D(uTex0, vUV.xy); }\n");
+                  link_program_counted(ui_prog,
+                      "uniform sampler2D uTex0;\nvarying vec4 vColor;\nvarying vec4 vUV;\n"
+                      "void main() { gl_FragColor = vec4(vColor.rgb, vColor.a * texture2D(uTex0, vUV.xy).a); }\n");
+                  link_program_counted(fill_prog,
+                      "uniform vec4 uFill;\nvarying vec4 vColor;\nvarying vec4 vUV;\n"
+                      "void main() { gl_FragColor = uFill; }\n");
+
+                  {
+                      std::vector<uint32_t> rgba(font_atlas_width * font_atlas_height);
+                      for (size_t i = 0; i < rgba.size(); i++) rgba[i] = 0x00FFFFFFu | ((uint32_t)font_atlas[i] << 24);
+                      upload_texture(TEX_FONT, font_atlas_width, font_atlas_height, rgba.data(), true, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+                  }
+                  const uint32_t white[4] = { 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF };
+                  upload_texture(TEX_WHITE, 2, 2, white, false, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+                  upload_texture(TEX_CPU_FRAME, 2, 2, white, true, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+
+                  const float uv[4] = { 0, 0, 1, 1 };
+                  present(0, uv, nullptr, 0, 0, 4.0f / 3.0f, {});
+                  check("init");
+                  std::fprintf(stderr, "[renderer] GLES2 ready (vertex shader %u, builtin programs ok %u bad %u)\n", vertex_shader, programs_ok, programs_bad);
+              }
+          };
+
+          std::atomic<uint32_t> GxmBackend::frames_shown{0};
+          EOF_CBFD_6
+          mkdir -p ios-legacy/include
+          cat > ios-legacy/include/malloc.h <<'EOF_CBFD_7'
+          // iOS has no <malloc.h>/memalign: the Vita-patched runtime uses both.
+          #pragma once
+          #include <stdlib.h>
+          static inline void* memalign(size_t alignment, size_t size) {
+              void* p = 0;
+              if (alignment < sizeof(void*)) alignment = sizeof(void*);
+              return posix_memalign(&p, alignment, size) == 0 ? p : 0;
+          }
+          EOF_CBFD_7
+          mkdir -p ios-legacy/include
+          cat > ios-legacy/include/vitashark.h <<'EOF_CBFD_8'
+          #include "psp2_compat.h"
+          EOF_CBFD_8
+          cat > ios-legacy/CMakeLists.txt <<'EOF_CBFD_9'
+          # Conker's Bad Fur Day: Recompiled - iOS 7 / armv7 (32-bit). Cross-compiled from Linux (Theos LLVM + iPhoneOS 9.3 SDK).
+          # The Vita port's sources are reused (compiled with -D__vita__=1 so all of its 32-bit fixes apply); the sceGxm
+          # renderer back is replaced by ios-legacy/src/gles2_backend.inc, the platform layer by ios_platform.cpp.
+          #   cmake -S ios-legacy -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=ios-legacy/cmake/ios-armv7-toolchain.cmake
+          cmake_minimum_required(VERSION 3.20)
+          project(ConkerIOS C CXX OBJC)
+
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_EXTENSIONS OFF)
+          set(CMAKE_C_STANDARD 11)
+          set(CMAKE_POSITION_INDEPENDENT_CODE OFF)
+          if(NOT CMAKE_BUILD_TYPE)
+            set(CMAKE_BUILD_TYPE Release)
+          endif()
+          set(CMAKE_C_FLAGS_RELEASE "-O2")
+          set(CMAKE_CXX_FLAGS_RELEASE "-O2")
+
+          get_filename_component(REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+          set(IOS_DIR "${CMAKE_CURRENT_LIST_DIR}")
+          set(VITA_SRC "${REPO_ROOT}/vita/src")
+          set(HOST_DIR "${REPO_ROOT}/host/src")
+          set(RUNTIME_DIR "${REPO_ROOT}/tools/N64ModernRuntime")
+          set(CONKER_PORT_VERSION "1.3.0-ios" CACHE STRING "")
+          set(CONKER_UPDATE_REPO "none/none" CACHE STRING "")
+
+          # ---- SDL2 (UIKit + OpenGL ES + CoreAudio, static), patched for iOS 7 / SDK 9.3 by scripts/fetch_sdl.sh
+          set(SDL_DIR "${IOS_DIR}/third_party/SDL")
+          if(NOT EXISTS "${SDL_DIR}/CMakeLists.txt")
+            message(FATAL_ERROR "Missing ${SDL_DIR}: run ios-legacy/scripts/fetch_sdl.sh first.")
+          endif()
+          foreach(o SHARED TEST TESTS INSTALL METAL RENDER_METAL VULKAN HAPTIC HIDAPI JOYSTICK SENSOR)
+            set(SDL_${o} OFF CACHE BOOL "" FORCE)
+          endforeach()
+          set(SDL_STATIC ON CACHE BOOL "" FORCE)
+          set(SDL_AUDIO ON CACHE BOOL "" FORCE)
+          set(SDL_OPENGLES ON CACHE BOOL "" FORCE)
+          set(SDL2_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
+          add_subdirectory("${SDL_DIR}" "${CMAKE_BINARY_DIR}/SDL2" EXCLUDE_FROM_ALL)
+
+          # ---- the runtime (ultramodern, librecomp), patched by the Vita port's submodule patches
+          add_compile_definitions(NDEBUG __vita__=1 CONKER_IOS_LEGACY=1 "CONKER_VITA_DATA_DIR=\".\"")
+          add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-faligned-allocation>" "$<$<COMPILE_LANGUAGE:C>:SHELL:-include ${IOS_DIR}/src/ios_sljit_wx.h>")
+          include_directories(BEFORE "${IOS_DIR}/include" "${IOS_DIR}/src")
+          set(FMT_OS OFF CACHE BOOL "" FORCE)
+          add_subdirectory("${RUNTIME_DIR}" "${CMAKE_BINARY_DIR}/N64ModernRuntime")
+
+          # ---- the recompiled game (generated from the user's ROM into RecompiledFuncs/)
+          if(NOT EXISTS "${REPO_ROOT}/RecompiledFuncs/inputs.sha256")
+            message(FATAL_ERROR "RecompiledFuncs/ is missing: run python3 recomp/recompile.py first.")
+          endif()
+          file(GLOB RECOMPILED_FUNCS CONFIGURE_DEPENDS "${REPO_ROOT}/RecompiledFuncs/funcs_*.c")
+          add_library(RecompiledFuncs STATIC ${RECOMPILED_FUNCS} "${REPO_ROOT}/RecompiledFuncs/tlb_pages.c")
+          target_include_directories(RecompiledFuncs PRIVATE "${RUNTIME_DIR}/N64Recomp/include" "${REPO_ROOT}/RecompiledFuncs")
+          target_compile_options(RecompiledFuncs PRIVATE -include setjmp.h -Wno-implicit-function-declaration -Wno-int-conversion
+            -fno-strict-aliasing -w)
+
+          # ---- the game
+          set(SRCS
+            ${IOS_DIR}/src/main_ios.cpp
+            ${IOS_DIR}/src/ios_platform.cpp
+            ${IOS_DIR}/src/ios_shims.c
+            ${VITA_SRC}/vita_renderer.cpp ${VITA_SRC}/tmem.cpp ${VITA_SRC}/bench.cpp ${VITA_SRC}/audio_hle.cpp
+            ${VITA_SRC}/audio_capture.cpp ${VITA_SRC}/controls.cpp ${VITA_SRC}/menu.cpp ${VITA_SRC}/button_icons.cpp
+            ${VITA_SRC}/button_art.cpp ${VITA_SRC}/vita_hooks.cpp ${VITA_SRC}/native60.cpp
+            ${HOST_DIR}/null_renderer.cpp ${HOST_DIR}/overlays.cpp ${HOST_DIR}/ultra_extras.cpp ${HOST_DIR}/mod_api.cpp
+            ${HOST_DIR}/rom_versions.cpp ${HOST_DIR}/widescreen.cpp ${HOST_DIR}/cutscene_aspect.cpp ${HOST_DIR}/field_of_view.cpp
+            ${HOST_DIR}/interpolation.cpp ${HOST_DIR}/extras.cpp ${HOST_DIR}/cutscene_skip.cpp ${HOST_DIR}/text_translation.cpp
+            ${HOST_DIR}/render_fixes.cpp ${HOST_DIR}/look_aim.cpp
+            ${REPO_ROOT}/RecompiledFuncs/rsp/audio_ucode.cpp)
+          add_executable(ConkerIOS ${SRCS})
+          target_include_directories(ConkerIOS PRIVATE ${HOST_DIR} ${VITA_SRC} ${RUNTIME_DIR}/thirdparty ${RUNTIME_DIR}/N64Recomp/include
+            ${REPO_ROOT}/RecompiledFuncs "${SDL_DIR}/include" "${SDL_DIR}/include/SDL2")
+          set_source_files_properties(${REPO_ROOT}/RecompiledFuncs/rsp/audio_ucode.cpp PROPERTIES COMPILE_OPTIONS "-w;-fno-strict-aliasing")
+          set_source_files_properties(${VITA_SRC}/vita_renderer.cpp ${VITA_SRC}/tmem.cpp PROPERTIES COMPILE_OPTIONS "-O3;-ffast-math")
+          set_source_files_properties(${VITA_SRC}/audio_hle.cpp PROPERTIES COMPILE_OPTIONS "-O3;-fno-strict-aliasing")
+          target_compile_options(ConkerIOS PRIVATE -g0)
+          target_compile_definitions(ConkerIOS PRIVATE CONKER_PORT_VERSION="${CONKER_PORT_VERSION}" CONKER_UPDATE_REPO="${CONKER_UPDATE_REPO}")
+
+          target_link_libraries(ConkerIOS PRIVATE
+            "-Wl,-force_load,$<TARGET_FILE:RecompiledFuncs>" RecompiledFuncs
+            librecomp ultramodern SDL2main SDL2-static
+            "-framework UIKit" "-framework Foundation" "-framework OpenGLES" "-framework QuartzCore"
+            "-framework CoreGraphics" "-framework AudioToolbox" "-framework CoreAudio" "-framework CoreMotion"
+            "-framework CoreFoundation" "-framework AVFoundation" "-framework CoreVideo" "-framework CoreMedia"
+            "-weak_framework GameController" "-Wl,-dead_strip" "-Wl,-map,${CMAKE_BINARY_DIR}/ConkerIOS.map")
+          EOF_CBFD_9
+          mkdir -p ios-legacy/cmake
+          cat > ios-legacy/cmake/ios-armv7-toolchain.cmake <<'EOF_CBFD_10'
+          # CMake toolchain: 32-bit iOS (armv7, deploy target iOS 7.0) from Linux, modern static libc++ (C++20).
+          # Inputs (env or -D): THEOS (dir holding toolchain/ and sdks/), COD_CXX (cxx-armv7 dir from build_libcxx.sh).
+          if(NOT DEFINED THEOS AND DEFINED ENV{THEOS})
+            set(THEOS "$ENV{THEOS}")
+          endif()
+          if(NOT DEFINED COD_CXX AND DEFINED ENV{COD_CXX})
+            set(COD_CXX "$ENV{COD_CXX}")
+          endif()
+          if(NOT THEOS OR NOT COD_CXX)
+            message(FATAL_ERROR "set THEOS and COD_CXX (env or -D)")
+          endif()
+          set(IOS_DEPLOYMENT_TARGET "7.0" CACHE STRING "iOS deployment target (LC_VERSION_MIN)")
+          set(IOS_SDK_NAME "iPhoneOS9.3.sdk" CACHE STRING "SDK dir name under THEOS/sdks")
+          set(_bin "${THEOS}/toolchain/linux/iphone/bin")
+          set(_sdk "${THEOS}/sdks/${IOS_SDK_NAME}")
+
+          set(CMAKE_SYSTEM_NAME Darwin)
+          set(CMAKE_SYSTEM_PROCESSOR arm)
+          set(CMAKE_SYSTEM_VERSION 13)
+          set(IOS TRUE)
+          set(APPLE TRUE)
+          set(CMAKE_CROSSCOMPILING TRUE)
+
+          set(CMAKE_C_COMPILER   "${_bin}/clang")
+          set(CMAKE_CXX_COMPILER "${_bin}/clang++")
+          set(CMAKE_OBJC_COMPILER   "${_bin}/clang")
+          set(CMAKE_OBJCXX_COMPILER "${_bin}/clang++")
+          set(CMAKE_ASM_COMPILER "${_bin}/clang")
+          set(CMAKE_AR     "${_bin}/llvm-ar"     CACHE FILEPATH "")
+          set(CMAKE_RANLIB "${_bin}/llvm-ranlib" CACHE FILEPATH "")
+          set(CMAKE_NM     "${_bin}/llvm-nm"     CACHE FILEPATH "")
+          set(CMAKE_STRIP  "${_bin}/llvm-strip"  CACHE FILEPATH "")
+          set(CMAKE_OBJDUMP "${_bin}/llvm-objdump" CACHE FILEPATH "")
+          set(CMAKE_INSTALL_NAME_TOOL "${_bin}/install_name_tool" CACHE FILEPATH "")
+          set(CMAKE_USER_MAKE_RULES_OVERRIDE "${CMAKE_CURRENT_LIST_DIR}/ios-armv7-ar-override.cmake")
+          set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+
+          # NOTE: clang rejects thread_local/__thread for iOS<9 triples even with -femulated-tls, so we *compile*
+          # with an ios9.0 triple and set the real deployment target (iOS 7.0) in the *link* flags.
+          set(_cc "-target armv7-apple-ios9.0 -isysroot ${_sdk} -fno-modules -fno-implicit-modules -fno-implicit-module-maps -femulated-tls -mfpu=neon -mcpu=cortex-a8 -ffunction-sections -fdata-sections -Wno-deprecated-declarations -Wno-unused-command-line-argument")
+          set(CMAKE_C_FLAGS_INIT      "${_cc}")
+          set(CMAKE_ASM_FLAGS_INIT    "${_cc}")
+          set(CMAKE_OBJC_FLAGS_INIT   "${_cc} -fobjc-runtime=ios-${IOS_DEPLOYMENT_TARGET}")
+          set(CMAKE_CXX_FLAGS_INIT    "${_cc} -nostdinc++ -isystem ${COD_CXX}/include/c++/v1")
+          set(CMAKE_OBJCXX_FLAGS_INIT "${_cc} -fobjc-runtime=ios-${IOS_DEPLOYMENT_TARGET} -nostdinc++ -isystem ${COD_CXX}/include/c++/v1")
+          # C++ default standard (project may override with CMAKE_CXX_STANDARD / target_compile_features)
+          set(CMAKE_CXX_STANDARD_DEFAULT 20)
+
+          # Link: last -target wins -> LC_VERSION_MIN = deployment target. -nostdlib++ drops the system libc++.1.dylib;
+          # our static libc++ (which already contains libc++abi + emutls) goes at the END of the link line.
+          set(_ld "-target armv7-apple-ios${IOS_DEPLOYMENT_TARGET} -nostdlib++ -Wl,-dead_strip -Wl,-w")  # -w: silence "object built for newer iOS (9.0) than linked (7.0)" (intentional, see NOTES)
+          set(CMAKE_EXE_LINKER_FLAGS_INIT    "${_ld}")
+          set(CMAKE_SHARED_LINKER_FLAGS_INIT "${_ld}")
+          set(CMAKE_MODULE_LINKER_FLAGS_INIT "${_ld}")
+          set(CMAKE_CXX_STANDARD_LIBRARIES_INIT "${COD_CXX}/lib/libc++.a")
+          set(CMAKE_CXX_STANDARD_LIBRARIES "${COD_CXX}/lib/libc++.a" CACHE STRING "")
+          set(CMAKE_OBJCXX_STANDARD_LIBRARIES "${COD_CXX}/lib/libc++.a" CACHE STRING "")
+
+          set(CMAKE_FIND_ROOT_PATH "${_sdk}")
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          EOF_CBFD_10
+          mkdir -p ios-legacy/cmake
+          cat > ios-legacy/cmake/ios-armv7-ar-override.cmake <<'EOF_CBFD_11'
+          # Loaded via CMAKE_USER_MAKE_RULES_OVERRIDE: use llvm-ar/ranlib instead of Darwin's libtool (absent on Linux).
+          foreach(L C CXX ASM OBJC OBJCXX)
+            set(CMAKE_${L}_CREATE_STATIC_LIBRARY "<CMAKE_AR> qc <TARGET> <LINK_FLAGS> <OBJECTS>" "<CMAKE_RANLIB> <TARGET>")
+          endforeach()
+          EOF_CBFD_11
+          mkdir -p ios-legacy/scripts
+          cat > ios-legacy/scripts/setup_toolchain.sh <<'EOF_CBFD_12'
+          #!/usr/bin/env bash
+          # Usage: setup_toolchain.sh [PREFIX]   (default $PWD/theos).  Idempotent.
+          # Installs iOS clang/ld64 toolchain into PREFIX/toolchain and iPhoneOS9.3.sdk into PREFIX/sdks.
+          set -euo pipefail
+          THEOS="$(mkdir -p "${1:-$PWD/theos}" && cd "${1:-$PWD/theos}" && pwd)"
+          TC_URL=https://github.com/L1ghtmann/llvm-project/releases/download/main-update_3-eabca92/iOSToolchain-x86_64.tar.xz
+          SDK_RAW=https://raw.githubusercontent.com/Sn0wCooder/theos-sdks/master/iPhoneOS9.3.sdk.tbz2
+          SDK_GIT=https://github.com/Sn0wCooder/theos-sdks.git
+          BIN="$THEOS/toolchain/linux/iphone/bin"
+          SDK="$THEOS/sdks/iPhoneOS9.3.sdk"
+          mkdir -p "$THEOS/toolchain" "$THEOS/sdks"
+          W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
+
+          if [ ! -x "$BIN/clang" ]; then
+            echo ">> toolchain"
+            curl -fsSL --retry 3 "$TC_URL" -o "$W/tc.tar.xz"
+            tar -xJf "$W/tc.tar.xz" -C "$THEOS/toolchain"
+          fi
+          if [ ! -d "$SDK/usr/include" ]; then
+            echo ">> sdk"
+            if curl -fsSL --retry 2 "$SDK_RAW" -o "$W/sdk.tbz2" 2>/dev/null; then :;
+            else # raw.githubusercontent.com may be blocked (e.g. sandboxes): fall back to git
+              echo "   raw download failed, using git clone"
+              git clone -q --depth 1 --filter=blob:none --sparse "$SDK_GIT" "$W/sdkrepo"
+              git -C "$W/sdkrepo" sparse-checkout set --no-cone /iPhoneOS9.3.sdk.tbz2
+              cp "$W/sdkrepo/iPhoneOS9.3.sdk.tbz2" "$W/sdk.tbz2"
+            fi
+            tar -xjf "$W/sdk.tbz2" -C "$THEOS/sdks"
+          fi
+          # module.map -> module.modulemap (clang looks for the latter)
+          find "$SDK" -name module.map | while read -r f; do
+            d="$(dirname "$f")"; [ -e "$d/module.modulemap" ] || mv "$f" "$d/module.modulemap"
+          done
+          "$BIN/clang" --version
+          ls -d "$SDK"
+          echo "THEOS=$THEOS"
+          EOF_CBFD_12
+          mkdir -p ios-legacy/scripts
+          cat > ios-legacy/scripts/build_libcxx.sh <<'EOF_CBFD_13'
+          #!/usr/bin/env bash
+          # Usage: build_libcxx.sh [PREFIX]   (default $PWD/theos; must already hold toolchain+sdks via setup_toolchain.sh)
+          # Builds static libc++/libc++abi (LLVM 19.1.7) for armv7-apple-ios and installs to PREFIX/cxx-armv7
+          set -euo pipefail
+          START=$(date +%s)
+          THEOS="$(cd "${1:-$PWD/theos}" && pwd)"
+          LLVM_VER=${LLVM_VER:-19.1.7}
+          WORK="${WORK:-$THEOS/../cxx-work}"; mkdir -p "$WORK"; WORK="$(cd "$WORK" && pwd)"
+          OUT="$THEOS/cxx-armv7"
+          BIN="$THEOS/toolchain/linux/iphone/bin"
+          SDK="$THEOS/sdks/iPhoneOS9.3.sdk"
+          # NOTE: clang refuses ANY thread_local/__thread for iOS < 9 targets even with -femulated-tls, so every
+          # object (incl. libc++) is *compiled* with an ios9.0 triple; the *deployment* target (LC_VERSION_MIN) is set at link time.
+          CTRIPLE=armv7-apple-ios9.0
+          CFLAGS_COMMON="-target $CTRIPLE -isysroot $SDK -fno-modules -fno-implicit-modules -fno-implicit-module-maps -femulated-tls -mthumb -mfpu=neon -mcpu=cortex-a8 -fvisibility=hidden -Wno-deprecated-declarations -Wno-unused-command-line-argument -O2 -g0 -ffunction-sections -fdata-sections"
+
+          SRC="$WORK/llvm-src"
+          if [ ! -f "$SRC/.done-$LLVM_VER" ]; then
+            mkdir -p "$SRC"
+            T="$WORK/llvm-project-$LLVM_VER.src.tar.xz"
+            [ -f "$T" ] || curl -fsSL --retry 3 -o "$T" "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VER/llvm-project-$LLVM_VER.src.tar.xz"
+            P="llvm-project-$LLVM_VER.src"
+            tar -xf "$T" -C "$SRC" --strip-components=1 \
+              $P/cmake $P/runtimes $P/libcxx $P/libcxxabi $P/libunwind $P/third-party \
+              $P/llvm/cmake $P/llvm/utils $P/llvm/CMakeLists.txt $P/compiler-rt/lib/builtins $P/compiler-rt/cmake
+            touch "$SRC/.done-$LLVM_VER"
+          fi
+
+          # ---- tool wrappers / cmake override: use llvm-ar+ranlib instead of Darwin's libtool ----
+          cat > "$WORK/ar-override.cmake" <<'EOC'
+          foreach(L C CXX ASM OBJC OBJCXX)
+            set(CMAKE_${L}_CREATE_STATIC_LIBRARY "<CMAKE_AR> qc <TARGET> <LINK_FLAGS> <OBJECTS>" "<CMAKE_RANLIB> <TARGET>")
+            set(CMAKE_${L}_COMPILER_WORKS TRUE)
+          endforeach()
+          EOC
+          cat > "$WORK/init.cmake" <<EOC
+          set(CMAKE_SYSTEM_NAME Darwin)
+          set(CMAKE_SYSTEM_PROCESSOR arm)
+          set(CMAKE_C_COMPILER   $BIN/clang)
+          set(CMAKE_CXX_COMPILER $BIN/clang++)
+          set(CMAKE_AR     $BIN/llvm-ar CACHE FILEPATH "")
+          set(CMAKE_RANLIB $BIN/llvm-ranlib CACHE FILEPATH "")
+          set(CMAKE_NM     $BIN/llvm-nm CACHE FILEPATH "")
+          set(CMAKE_STRIP  $BIN/llvm-strip CACHE FILEPATH "")
+          set(CMAKE_USER_MAKE_RULES_OVERRIDE $WORK/ar-override.cmake)
+          set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+          set(CMAKE_C_COMPILER_WORKS TRUE)
+          set(CMAKE_CXX_COMPILER_WORKS TRUE)
+          set(CMAKE_C_FLAGS_INIT   "$CFLAGS_COMMON")
+          set(CMAKE_CXX_FLAGS_INIT "$CFLAGS_COMMON")
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          EOC
+
+          # ---- iOS 7 patches to libc++ sources (see NOTES.md) ----
+          PATCHMARK="$SRC/.patched"
+          if [ ! -f "$PATCHMARK" ]; then
+            python3 -I - "$SRC" <<'PYEOF'
+          import sys
+          src=sys.argv[1]
+          def sub(path, old, new):
+              p=src+'/'+path; s=open(p).read()
+              assert old in s, (path, old)
+              open(p,'w').write(s.replace(old,new,1))
+          # 1. iOS<10 has no clock_gettime/CLOCK_*: use gettimeofday for system_clock / filesystem clock
+          sub('libcxx/src/chrono.cpp','#if defined(__APPLE__) || defined(__gnu_hurd__) || defined(__OpenBSD__)','#if defined(__gnu_hurd__) || defined(__OpenBSD__)')
+          sub('libcxx/src/filesystem/filesystem_clock.cpp','#if defined(__APPLE__) || defined(__gnu_hurd__)','#if defined(__gnu_hurd__)')
+          # 2. steady_clock on Apple: mach_absolute_time (clock_gettime(CLOCK_MONOTONIC_RAW) is iOS 10+)
+          sub('libcxx/src/chrono.cpp', """static steady_clock::time_point __libcpp_steady_clock_now() {
+            struct timespec tp;
+            if (0 != clock_gettime(CLOCK_MONOTONIC_RAW, &tp))
+              __throw_system_error(errno, "clock_gettime(CLOCK_MONOTONIC_RAW) failed");
+            return steady_clock::time_point(seconds(tp.tv_sec) + nanoseconds(tp.tv_nsec));
+          }""", """#    include <mach/mach_time.h>
+          static steady_clock::time_point __libcpp_steady_clock_now() {
+            static mach_timebase_info_data_t tb = {0, 0};
+            if (tb.denom == 0) mach_timebase_info(&tb);
+            unsigned long long t = mach_absolute_time();
+            unsigned long long ns = (t / tb.denom) * tb.numer + (t % tb.denom) * tb.numer / tb.denom;
+            return steady_clock::time_point(nanoseconds(ns));
+          }""")
+          # 3. libc++abi excludes __cxa_thread_atexit (pthread-key fallback) on Apple; we need it for emulated-TLS dtors
+          sub('libcxxabi/src/CMakeLists.txt','AND NOT (APPLE OR CYGWIN)','AND NOT CYGWIN')
+          # 4. no __cxa_thread_atexit_impl in iOS libSystem (weak ref cannot be left undefined with ld64): always use the fallback
+          sub('libcxxabi/src/cxa_thread_atexit.cpp', """  extern "C"
+          #ifndef HAVE___CXA_THREAD_ATEXIT_IMPL
+            // A weak symbol is used to detect this function's presence in the C library
+            // at runtime, even if libc++ is built against an older libc
+            _LIBCXXABI_WEAK
+          #endif
+            int __cxa_thread_atexit_impl(Dtor, void*, void*);""", """  static int (*const __cxa_thread_atexit_impl)(Dtor, void*, void*) = nullptr;""")
+          # 5. openat/fdopendir/unlinkat are iOS 8+: use libc++'s portable (non-*at) remove_all implementation on Apple
+          sub('libcxx/src/filesystem/operations.cpp','#if defined(_LIBCPP_WIN32API) || defined(__MVS__)\n','#if defined(_LIBCPP_WIN32API) || defined(__MVS__) || defined(__APPLE__)\n')
+          PYEOF
+            touch "$PATCHMARK"
+          fi
+
+          B="$WORK/build-libcxx"; rm -rf "$B"
+          cmake -S "$SRC/runtimes" -B "$B" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$WORK/init.cmake" \
+            -DCMAKE_INSTALL_PREFIX="$OUT" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi" \
+            -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_DOCS=OFF \
+            -DLIBCXX_ENABLE_SHARED=OFF -DLIBCXX_ENABLE_STATIC=ON \
+            -DLIBCXX_ENABLE_STATIC_ABI_LIBRARY=ON \
+            -DLIBCXX_CXX_ABI=libcxxabi \
+            -DLIBCXXABI_ENABLE_SHARED=OFF -DLIBCXXABI_ENABLE_STATIC=ON \
+            -DLIBCXXABI_USE_LLVM_UNWINDER=OFF \
+            -DLIBCXX_INCLUDE_TESTS=OFF -DLIBCXX_INCLUDE_BENCHMARKS=OFF -DLIBCXXABI_INCLUDE_TESTS=OFF \
+            -DLIBCXX_ENABLE_FILESYSTEM=ON -DLIBCXX_ENABLE_THREADS=ON \
+            -DLIBCXX_ENABLE_EXCEPTIONS=ON -DLIBCXXABI_ENABLE_EXCEPTIONS=ON \
+            -DLIBCXX_ENABLE_RTTI=ON \
+            -DLIBCXX_ENABLE_VENDOR_AVAILABILITY_ANNOTATIONS=OFF \
+            -DLIBCXX_INSTALL_MODULES=OFF \
+            -DLIBCXX_EXTRA_SITE_DEFINES="_LIBCPP_HAS_NO_C11_ALIGNED_ALLOC" \
+            -DLIBCXXABI_HAS_CXA_THREAD_ATEXIT_IMPL=OFF \
+            -DLIBCXX_HERMETIC_STATIC_LIBRARY=ON \
+            -DLIBCXXABI_HERMETIC_STATIC_LIBRARY=ON
+          ninja -C "$B" -j"$(nproc)" cxx cxxabi
+          ninja -C "$B" install-cxx install-cxxabi install-cxx-headers install-cxxabi-headers || ninja -C "$B" install
+
+
+          # ---- emulated-TLS runtime (compiler-rt emutls.c) + _tlv_atexit shim, appended into libc++.a ----
+          # clang for Darwin emits _tlv_atexit() for dtors of thread_local objects (libSystem only has it on iOS 9+);
+          # route it to libc++abi's __cxa_thread_atexit fallback (pthread-key based).
+          TLSD="$WORK/tls"; rm -rf "$TLSD"; mkdir -p "$TLSD"
+          cat > "$TLSD/ios_tlv_shim.c" <<'EOC'
+          extern int __cxa_thread_atexit(void (*)(void *), void *, void *);
+          void _tlv_atexit(void (*dtor)(void *), void *obj) { __cxa_thread_atexit(dtor, obj, 0); }
+          EOC
+          for f in "$SRC/compiler-rt/lib/builtins/emutls.c" "$TLSD/ios_tlv_shim.c"; do
+            "$BIN/clang" $CFLAGS_COMMON -DNDEBUG -I"$SRC/compiler-rt/lib/builtins" -c "$f" -o "$TLSD/$(basename "$f" .c).o"
+          done
+          "$BIN/llvm-ar" qc "$OUT/lib/libc++.a" "$TLSD/emutls.o" "$TLSD/ios_tlv_shim.o"
+          "$BIN/llvm-ranlib" "$OUT/lib/libc++.a"
+
+          echo "build_libcxx: libc++ done in $(( $(date +%s) - START ))s"
+          EOF_CBFD_13
+          mkdir -p ios-legacy/scripts
+          cat > ios-legacy/scripts/fetch_sdl.sh <<'EOF_CBFD_14'
+          #!/usr/bin/env bash
+          # Fetch SDL 2.32.10 into ios-legacy/third_party/SDL and apply the iOS 7 / SDK 9.3 patch.
+          # Usage: fetch_sdl.sh [path/to/SDL2-2.32.10.tar.gz]   (downloads if no tarball is given)
+          set -euo pipefail
+          R="$(cd "$(dirname "$0")/.." && pwd)"
+          VER=2.32.10
+          DEST="$R/third_party/SDL"
+          TAR="${1:-$R/third_party/SDL2-$VER.tar.gz}"
+          mkdir -p "$R/third_party"
+          if [ ! -f "$TAR" ]; then
+            curl -fL "https://github.com/libsdl-org/SDL/releases/download/release-$VER/SDL2-$VER.tar.gz" -o "$TAR"
+          fi
+          rm -rf "$DEST" "$R/third_party/SDL2-$VER"
+          tar -xzf "$TAR" -C "$R/third_party"
+          mv "$R/third_party/SDL2-$VER" "$DEST"
+          patch -d "$DEST" -p1 < "$R/patches/sdl2-ios7.patch"
+          # SDK 9.3 lacks iOS 10 types (UIApplicationOpenURLOptionsKey): use the old openURL: delegate.
+          F="$DEST/src/video/uikit/SDL_uikitappdelegate.m"
+          grep -q 'TARGET_OS_TV || (defined(__IPHONE_9_0)' "$F"
+          sed -i 's/^#if TARGET_OS_TV || (defined(__IPHONE_9_0) && __IPHONE_OS_VERSION_MIN_REQUIRED >= __IPHONE_9_0)/#if 0/' "$F"
+          echo "SDL $VER ready (iOS 7 patch applied) at $DEST"
+          EOF_CBFD_14
+          mkdir -p ios-legacy/scripts
+          cat > ios-legacy/scripts/package_ios.sh <<'EOF_CBFD_15'
+          #!/usr/bin/env bash
+          # Usage: package_ios.sh <build-dir> [out-dir]
+          # -> <out>/ConkerIOS.ipa (ldid fake-signed). No game data inside: copy your US ROM as baserom.us.z64
+          #    into the app's Documents folder (iTunes file sharing; jailbroken: /var/mobile/Applications/.../Documents).
+          set -euo pipefail
+          B="${1:?build dir}"; shift
+          OUT="$B/out"
+          if [ $# -gt 0 ]; then OUT="$1"; shift; fi
+          R="$(cd "$(dirname "$0")/.." && pwd)"
+          BIN="$B/ConkerIOS"; [ -f "$BIN" ] || { echo "no $BIN"; exit 1; }
+          rm -rf "$OUT/Payload"; APP="$OUT/Payload/ConkerIOS.app"; mkdir -p "$APP"
+          cp "$BIN" "$APP/ConkerIOS"
+          cp "$R/resources/Info.plist" "$APP/"
+          find "$R/resources" -maxdepth 1 -name '*.png' -exec cp {} "$APP/" \;
+          LDID="${LDID:-$(command -v ldid || ls ${THEOS:-/nonexistent}/toolchain/linux/iphone/bin/ldid 2>/dev/null || true)}"
+          if [ -n "$LDID" ]; then "$LDID" -S"$R/resources/entitlements.plist" "$APP/ConkerIOS"; else echo "warning: ldid not found, binary unsigned"; fi
+          (cd "$OUT" && rm -f ConkerIOS.ipa && zip -qr ConkerIOS.ipa Payload)
+          echo "built $OUT/ConkerIOS.ipa"
+          EOF_CBFD_15
+          mkdir -p ios-legacy/scripts
+          cat > ios-legacy/scripts/patch_recomp_h.py <<'EOF_CBFD_16'
+          #!/usr/bin/env python3
+          """32-bit host fix for N64Recomp's recomp.h (the Vita port's snapshot lacks it):
+           - guest addresses are folded into RDRAM with RECOMP_ADDR (a 32-bit host can't subtract 0xFFFFFFFF80000000
+             from a 64-bit gpr into a pointer); the 64 MB window covers KSEG0 and the 16/32 MB TLB copies;
+           - portable 64x64->128 DMULT/DMULTU where there is no __int128.
+          usage: patch_recomp_h.py path/to/recomp.h [...]"""
+          import re, sys
+          for path in sys.argv[1:]:
+              s = open(path).read()
+              if 'RECOMP_ADDR' in s:
+                  print('already patched:', path); continue
+              s, n = re.subn(r'rdram \+ \(\((.*?)\) - 0xFFFFFFFF80000000\)', r'rdram + RECOMP_ADDR(\1)', s)
+              assert n >= 7, (path, n)
+              assert '#include <stdint.h>\n' in s
+              s = s.replace('#include <stdint.h>\n', '#include <stdint.h>\n#define RECOMP_ADDR(a) ((uintptr_t)((uint32_t)(a) & 0x03FFFFFFu))\n', 1)
+              old = '#error "128-bit integer type not found"\n'
+              assert old in s
+              s = s.replace(old, '''static inline void DMULTU(uint64_t a, uint64_t b, uint64_t* lo64, uint64_t* hi64) {
+              uint64_t a0 = (uint32_t)a, a1 = a >> 32, b0 = (uint32_t)b, b1 = b >> 32;
+              uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+              uint64_t mid = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
+              *lo64 = (mid << 32) | (uint32_t)p00;
+              *hi64 = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+          }
+          static inline void DMULT(int64_t a, int64_t b, int64_t* lo64, int64_t* hi64) {
+              uint64_t lo, hi;
+              DMULTU((uint64_t)a, (uint64_t)b, &lo, &hi);
+              if (a < 0) hi -= (uint64_t)b;
+              if (b < 0) hi -= (uint64_t)a;
+              *lo64 = (int64_t)lo; *hi64 = (int64_t)hi;
+          }
+          ''', 1)
+              open(path, 'w').write(s)
+              print('patched', path, n, 'sites')
+          EOF_CBFD_16
+          mkdir -p ios-legacy/resources
+          cat > ios-legacy/resources/Info.plist <<'EOF_CBFD_17'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>CFBundleDevelopmentRegion</key><string>en</string>
+          	<key>CFBundleExecutable</key><string>ConkerIOS</string>
+          	<key>CFBundleIdentifier</key><string>com.conkerport.conker.armv7</string>
+          	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+          	<key>CFBundleName</key><string>Conker</string>
+          	<key>CFBundleDisplayName</key><string>Conker BFD</string>
+          	<key>CFBundlePackageType</key><string>APPL</string>
+          	<key>CFBundleShortVersionString</key><string>1.3.0</string>
+          	<key>CFBundleVersion</key><string>1</string>
+          	<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+          	<key>MinimumOSVersion</key><string>7.0</string>
+          	<key>LSRequiresIPhoneOS</key><true/>
+          	<key>UIRequiredDeviceCapabilities</key><array><string>armv7</string><string>opengles-2</string></array>
+          	<key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+          	<key>UISupportedInterfaceOrientations</key>
+          	<array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
+          	<key>UISupportedInterfaceOrientations~ipad</key>
+          	<array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
+          	<key>UIStatusBarHidden</key><true/>
+          	<key>UIViewControllerBasedStatusBarAppearance</key><false/>
+          	<key>UIRequiresFullScreen</key><true/>
+          	<key>UIFileSharingEnabled</key><true/>
+          </dict>
+          </plist>
+          EOF_CBFD_17
+          mkdir -p ios-legacy/resources
+          cat > ios-legacy/resources/entitlements.plist <<'EOF_CBFD_18'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>get-task-allow</key>
+          	<true/>
+          </dict>
+          </plist>
+          EOF_CBFD_18
+          mkdir -p ios-legacy/patches
+          cat > ios-legacy/patches/sdl2-ios7.patch <<'EOF_CBFD_19'
+          diff -ruN a/CMakeLists.txt b/CMakeLists.txt
+          --- a/CMakeLists.txt	2026-11-10 05:41:22.490892773 +0000
+          +++ b/CMakeLists.txt	2026-11-10 05:41:22.495429990 +0000
+          @@ -2095,7 +2095,7 @@
+             # !!! FIXME: we need Carbon for some very old API calls in
+             # !!! FIXME:  src/video/cocoa/SDL_cocoakeyboard.c, but we should figure out
+             # !!! FIXME:  how to dump those.
+          -  if(MACOS)
+          +  if(MACOS AND NOT IOS)
+               set(SDL_FRAMEWORK_COCOA 1)
+               set(SDL_FRAMEWORK_CARBON 1)
+             endif()
+          @@ -2140,8 +2140,9 @@
+             if(SDL_JOYSTICK)
+               file(GLOB MFI_JOYSTICK_SOURCES ${SDL2_SOURCE_DIR}/src/joystick/iphoneos/*.m)
+               if(IOS OR TVOS OR VISIONOS OR WATCHOS)
+          -      file(GLOB JOYSTICK_SOURCES ${SDL2_SOURCE_DIR}/src/joystick/steam/*.c)
+          -      set(SDL_JOYSTICK_MFI 1)
+          +      file(GLOB JOYSTICK_SOURCES ${SDL2_SOURCE_DIR}/src/joystick/steam/*.c ${SDL2_SOURCE_DIR}/src/joystick/dummy/*.c)
+          +      set(SDL_JOYSTICK_DUMMY 1)
+          +      set(MFI_JOYSTICK_SOURCES "")
+                 if(IOS OR VISIONOS OR WATCHOS)
+                   set(SDL_FRAMEWORK_COREMOTION 1)
+                 endif()
+          @@ -2350,7 +2351,7 @@
+             endif()
+             if(SDL_FRAMEWORK_COREMOTION)
+               list(APPEND PKGCONFIG_LDFLAGS "-Wl,-framework,CoreMotion")
+          -    list(APPEND CMAKE_LIBS "$<LINK_LIBRARY:FRAMEWORK,Coremotion>")
+          +    list(APPEND CMAKE_LIBS "$<LINK_LIBRARY:FRAMEWORK,CoreMotion>")
+             endif()
+             if(SDL_FRAMEWORK_FOUNDATION)
+               list(APPEND PKGCONFIG_LDFLAGS "-Wl,-framework,Foundation")
+          diff -ruN a/src/audio/coreaudio/SDL_coreaudio.m b/src/audio/coreaudio/SDL_coreaudio.m
+          --- a/src/audio/coreaudio/SDL_coreaudio.m	2026-11-10 05:41:22.501202592 +0000
+          +++ b/src/audio/coreaudio/SDL_coreaudio.m	2026-11-10 10:46:57.243164976 +0000
+          @@ -418,22 +418,22 @@
+                       options |= 0x4; /* AVAudioSessionCategoryOptionAllowBluetooth; */
+                   }
+                   if (category == AVAudioSessionCategoryPlayAndRecord) {
+          -            options |= AVAudioSessionCategoryOptionAllowBluetoothA2DP |
+          -                       AVAudioSessionCategoryOptionAllowAirPlay;
+          +            options |= 0x20 /* AllowBluetoothA2DP, iOS 10 */ |
+          +                       0x40 /* AllowAirPlay, iOS 10 */;
+                   }
+                   if (category == AVAudioSessionCategoryPlayback ||
+                       category == AVAudioSessionCategoryPlayAndRecord) {
+                       options |= AVAudioSessionCategoryOptionDuckOthers;
+                   }
+
+          -        if ([session respondsToSelector:@selector(setCategory:mode:options:error:)]) {
+          +        if ([session respondsToSelector:@selector(setCategory:withOptions:error:)]) {
+                       if (![session.category isEqualToString:category] || session.categoryOptions != options) {
+                           /* Stop the current session so we don't interrupt other application audio */
+                           pause_audio_devices();
+                           [session setActive:NO error:nil];
+                           session_active = NO;
+
+          -                if (![session setCategory:category mode:mode options:options error:&err]) {
+          +                if (![session setCategory:category withOptions:options error:&err] /* mode variant is iOS 10+ */) {
+                               NSString *desc = err.description;
+                               SDL_SetError("Could not set Audio Session category: %s", desc.UTF8String);
+                               return NO;
+          diff -ruN a/src/joystick/SDL_joystick.c b/src/joystick/SDL_joystick.c
+          --- a/src/joystick/SDL_joystick.c	2026-11-10 05:41:22.274892760 +0000
+          +++ b/src/joystick/SDL_joystick.c	2026-11-10 05:41:22.338892764 +0000
+          @@ -73,9 +73,6 @@
+           #ifdef SDL_JOYSTICK_IOKIT
+               &SDL_DARWIN_JoystickDriver,
+           #endif
+          -#if (defined(__MACOSX__) || defined(__IPHONEOS__) || defined(__TVOS__)) && !defined(SDL_JOYSTICK_DISABLED)
+          -    &SDL_IOS_JoystickDriver,
+          -#endif
+           #ifdef SDL_JOYSTICK_ANDROID
+               &SDL_ANDROID_JoystickDriver,
+           #endif
+          @@ -3594,3 +3591,6 @@
+           }
+
+           /* vi: set ts=4 sw=4 expandtab: */
+          +
+          +/* iOS build without the MFi driver: satisfy SDL_uikitview.m */
+          +int SDL_AppleTVRemoteOpenedAsJoystick = 0;
+          diff -ruN a/src/misc/ios/SDL_sysurl.m b/src/misc/ios/SDL_sysurl.m
+          --- a/src/misc/ios/SDL_sysurl.m	2026-11-10 05:41:21.898892738 +0000
+          +++ b/src/misc/ios/SDL_sysurl.m	2026-11-10 05:41:22.122892751 +0000
+          @@ -32,7 +32,7 @@
+                       return SDL_SetError("No handler registered for this type of URL");
+                   }
+                   if (@available(iOS 10.0, tvOS 10.0, *)) {
+          -            [[UIApplication sharedApplication] openURL:nsurl options:@{} completionHandler:^(BOOL success) {}];
+          +            [[UIApplication sharedApplication] openURL:nsurl];
+                   } else {
+                       #ifndef SDL_PLATFORM_VISIONOS   /* Fallback is never available in any version of VisionOS (but correct API always is). */
+                       [[UIApplication sharedApplication] openURL:nsurl];
+          diff -ruN a/src/video/uikit/SDL_uikitappdelegate.m b/src/video/uikit/SDL_uikitappdelegate.m
+          --- a/src/video/uikit/SDL_uikitappdelegate.m	2026-11-10 05:41:22.144030880 +0000
+          +++ b/src/video/uikit/SDL_uikitappdelegate.m	2026-11-10 05:41:22.146343310 +0000
+          @@ -34,7 +34,6 @@
+           #include "../../events/SDL_events_c.h"
+
+           #if !TARGET_OS_TV
+          -#include <AvailabilityVersions.h>
+
+           # ifndef __IPHONE_13_0
+           # define __IPHONE_13_0 130000
+          diff -ruN a/src/video/uikit/SDL_uikitmodes.m b/src/video/uikit/SDL_uikitmodes.m
+          --- a/src/video/uikit/SDL_uikitmodes.m	2026-11-10 05:41:22.163866508 +0000
+          +++ b/src/video/uikit/SDL_uikitmodes.m	2026-11-10 05:41:22.165778314 +0000
+          @@ -153,7 +153,7 @@
+                        * Estimate the DPI based on the screen scale multiplied by the base DPI for the device
+                        * type (e.g. based on iPhone 1 and iPad 1)
+                        */
+          -            float scale = (float)screen.nativeScale;
+          +            float scale = (float)([screen respondsToSelector:@selector(nativeScale)] ? screen.nativeScale : screen.scale); /* iOS 7: nativeScale is iOS 8+ */
+                       float defaultDPI;
+                       if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+                           defaultDPI = 132.0f;
+          diff -ruN a/src/video/uikit/SDL_uikitviewcontroller.m b/src/video/uikit/SDL_uikitviewcontroller.m
+          --- a/src/video/uikit/SDL_uikitviewcontroller.m	2026-11-10 05:41:22.150892753 +0000
+          +++ b/src/video/uikit/SDL_uikitviewcontroller.m	2026-11-10 05:41:22.155932339 +0000
+          @@ -56,8 +56,8 @@
+           #pragma clang diagnostic push
+           #pragma clang diagnostic ignored "-Wunguarded-availability-new"
+                   if ([viewcontroller respondsToSelector:@selector(setNeedsUpdateOfHomeIndicatorAutoHidden)]) {
+          -            [viewcontroller setNeedsUpdateOfHomeIndicatorAutoHidden];
+          -            [viewcontroller setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+          +            [viewcontroller performSelector:@selector(setNeedsUpdateOfHomeIndicatorAutoHidden)];
+          +            [viewcontroller performSelector:@selector(setNeedsUpdateOfScreenEdgesDeferringSystemGestures)];
+                   }
+           #pragma clang diagnostic pop
+               }
+          @@ -123,6 +123,7 @@
+                    * To enable this on phones, you should add the following line to Info.plist:
+                    * <key>CADisableMinimumFrameDurationOnPhone</key> <true/>
+                    */
+          +#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 150000
+                   if (@available(iOS 15.0, tvOS 15.0, *)) {
+                       SDL_DisplayMode mode;
+                       if (SDL_GetDesktopDisplayMode(0, &mode) == 0 && mode.refresh_rate > 60.0f) {
+          @@ -132,6 +133,7 @@
+                           [displayLink addToRunLoop:NSRunLoop.currentRunLoop forMode:NSDefaultRunLoopMode];
+                       }
+                   }
+          +#endif
+               }
+               return self;
+           }
+          diff -ruN a/src/video/uikit/SDL_uikitwindow.m b/src/video/uikit/SDL_uikitwindow.m
+          --- a/src/video/uikit/SDL_uikitwindow.m	2026-11-10 05:41:22.130892752 +0000
+          +++ b/src/video/uikit/SDL_uikitwindow.m	2026-11-10 05:41:22.136189322 +0000
+          @@ -367,7 +367,7 @@
+               CGFloat scale = 1.0;
+
+               if (window->flags & SDL_WINDOW_ALLOW_HIGHDPI) {
+          -        scale = windata.uiwindow.screen.nativeScale;
+          +        scale = [windata.uiwindow.screen respondsToSelector:@selector(nativeScale)] ? windata.uiwindow.screen.nativeScale : windata.uiwindow.screen.scale; /* iOS 7 */
+               }
+
+               /* Integer truncation of fractional values matches SDL_uikitmetalview and
+          EOF_CBFD_19
+          # psp2 headers -> one compat header
+          for h in psp2/apputil psp2/audioout psp2/ctrl psp2/display psp2/gxm psp2/io/stat psp2/kernel/clib psp2/kernel/cpu \
+                   psp2/kernel/processmgr psp2/kernel/sysmem psp2/kernel/threadmgr psp2/power psp2/sysmodule psp2/system_param psp2/touch; do
+            mkdir -p "ios-legacy/include/$(dirname $h)"
+            echo '#include "psp2_compat.h"' > "ios-legacy/include/$h.h"
+          done
+
+      - name: Patch the Vita port's sources and the runtime
+        run: |
+          set -e
+          git -C tools/N64Recomp apply "$PWD/vita/submodule-patches/tools_N64Recomp.patch"
+          git -C tools/N64ModernRuntime apply "$PWD/vita/submodule-patches/tools_N64ModernRuntime.patch"
+          python3 -I ios-legacy/scripts/patch_recomp_h.py tools/N64ModernRuntime/N64Recomp/include/recomp.h tools/N64Recomp/include/recomp.h
+          sed -i 's|#include "gxm_backend.inc"|#include "gles2_backend.inc"|' vita/src/vita_renderer.cpp
+          grep -q gles2_backend.inc vita/src/vita_renderer.cpp
+          # the iOS hooks must be declared outside the renderer's anonymous namespace
+          sed -i '0,/#include/s//#include "ios_platform.hpp"\n#include/' vita/src/vita_renderer.cpp
+          python3 -I - <<'PY'
+          import re
+          p='vita/src/vita_platform.hpp'
+          s=open(p).read()
+          s,n=re.subn(r'#define CONKER_VITA_DATA_DIR [^\n]*','#ifndef CONKER_VITA_DATA_DIR\n#define CONKER_VITA_DATA_DIR "."\n#endif',s)
+          assert n==1
+          open(p,'w').write(s)
+          PY
+
+      - name: Recompile the game from the ROM (host tools)
+        run: |
+          set -e
+          cmake -S tools/N64Recomp -B tools/N64Recomp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          cmake --build tools/N64Recomp/build --target N64RecompCLI RSPRecomp
+          python3 recomp/recompile.py
+          ls RecompiledFuncs | head
+
+      - name: Cache toolchain
+        id: tc
+        uses: actions/cache@v4
+        with:
+          path: |
+            theos
+          key: ios7-toolchain-${{ hashFiles('.github/workflows/build-ios-legacy.yml') }}
+
+      - name: Theos toolchain, iPhoneOS9.3 SDK, static libc++
+        if: steps.tc.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          bash ios-legacy/scripts/setup_toolchain.sh "$PWD/theos"
+          bash ios-legacy/scripts/build_libcxx.sh "$PWD/theos"
+
+      - name: SDL2 (patched for iOS 7)
+        run: bash ios-legacy/scripts/fetch_sdl.sh
+
+      - name: Configure and build
+        run: |
+          set -e
+          export THEOS="$PWD/theos" COD_CXX="$PWD/theos/cxx-armv7"
+          cmake -S ios-legacy -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE="$PWD/ios-legacy/cmake/ios-armv7-toolchain.cmake" \
+            -DCMAKE_MAKE_PROGRAM="$(command -v ninja)" -DCMAKE_BUILD_TYPE=Release
+          cmake --build build 2>&1 | tee build.log
+
+      - name: Verify Mach-O armv7
+        run: |
+          file build/ConkerIOS
+          file build/ConkerIOS | grep -qi "armv7"
+
+      - name: Package IPA and deb
+        run: |
+          set -e
+          export THEOS="$PWD/theos"
+          bash ios-legacy/scripts/package_ios.sh build build/out
+          D=build/deb/Applications/ConkerIOS.app; mkdir -p "$D" build/deb/DEBIAN
+          cp -r build/out/Payload/ConkerIOS.app/* "$D/"
+          printf 'Package: com.conkerport.conker.armv7\nName: Conker BFD Recompiled\nVersion: 1.3.0\nArchitecture: iphoneos-arm\nDescription: Conker recomp for iOS 7 (armv7)\nMaintainer: port\nSection: Games\n' > build/deb/DEBIAN/control
+          dpkg-deb -b build/deb build/out/ConkerIOS.deb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ConkerIOS-armv7
+          path: |
+            build/out/ConkerIOS.ipa
+            build/out/ConkerIOS.deb
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: |
+            build.log
+            build/ConkerIOS.map
+          if-no-files-found: ignore
