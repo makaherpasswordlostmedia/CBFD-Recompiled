@@ -1183,7 +1183,7 @@ jobs:
                       if (n >= (int)sizeof(line)) break;
                   }
                   const uint32_t el = expand_lists.exchange(0), eu = expand_us.exchange(0);
-                  std::fprintf(stderr, "%s; expander %u lists/%ums\n", line, el, eu / 1000);
+                  std::fprintf(stderr, "%s; expander %u lists/%ums; dropped draws %u\n", line, el, eu / 1000, dropped);
                   std::memset(op_n, 0, sizeof(op_n));
                   std::memset(op_us, 0, sizeof(op_us));
               }
@@ -1280,6 +1280,8 @@ jobs:
                   const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
                   if (status != GL_FRAMEBUFFER_COMPLETE) std::fprintf(stderr, "[gles2] framebuffer %u incomplete: 0x%x\n", fbo_id, status);
                   f.valid = status == GL_FRAMEBUFFER_COMPLETE;
+                  std::fprintf(stderr, "[gles2] fbo %u: %ux%u tex %u (gl %u) depth %d -> %s\n", fbo_id, pw, ph, tex_id, t.gl, (int)with_depth, f.valid ? "complete" : "INCOMPLETE");
+                  check("create_framebuffer");
                   cur_fbo = ~0u;
                   // GL's clear: black, alpha 1 (and depth 1).
                   glViewport(0, 0, pw, ph);
@@ -1362,7 +1364,8 @@ jobs:
                   OpTimer timer(*this, OP_PROGRAM);
                   if (id >= programs.size()) programs.resize(id + 64);
                   programs[id] = Program{};
-                  link_program(programs[id], fs);
+                  link_program_counted(programs[id], fs);
+                  check("create_program");
               }
 
               // ---------------------------------------------------- drawing
@@ -1387,9 +1390,17 @@ jobs:
                       icount = d.icount;
                   }
                   bind_framebuffer(d.fbo, d.fb_w, d.fb_h);
-                  if (cur_fbo != d.fbo || d.program >= programs.size()) { dropped++; return; }
+                  if (cur_fbo != d.fbo || d.program >= programs.size()) {
+                      if (dropped++ < 12) std::fprintf(stderr, "[gles2] drop: fbo %u (bound %u, have %zu, valid %d) program %u of %zu\n", d.fbo, cur_fbo,
+                          fbos.size(), d.fbo < fbos.size() ? (int)fbos[d.fbo].valid : -1, d.program, programs.size());
+                      return;
+                  }
                   Program& p = programs[d.program];
-                  if (!p.valid || icount == 0) { dropped++; return; }
+                  if (!p.valid || icount == 0) {
+                      if (dropped++ < 12) std::fprintf(stderr, "[gles2] drop: program %u valid=%d icount=%u\n", d.program, (int)p.valid, icount);
+                      return;
+                  }
+                  if (GLenum e = glGetError(); e != GL_NO_ERROR && gl_errors++ < 12) std::fprintf(stderr, "[gles2] GL error 0x%x before draw\n", e);
                   set_scissor(d.scissor);
                   apply_scissor();
                   // As the sceGxm back: with the depth test "off" an always-passing test still writes.
@@ -1401,6 +1412,13 @@ jobs:
                   set_texture(1, d.tex[1]);
                   set_attribs(vsrc);
                   glDrawElements(GL_TRIANGLES, icount, GL_UNSIGNED_SHORT, isrc);
+                  if (draws_ok++ < 6) {
+                      std::fprintf(stderr, "[gles2] draw #%u: fbo %u (%ux%u) prog %u(gl %u) tex %u/%u blend %d depth %d/%d idx %u scissor %d,%d,%d,%d\n", draws_ok, d.fbo,
+                          scene_w, scene_h, d.program, p.prog, d.tex[0], d.tex[1], (int)d.blend, (int)d.depth_test, (int)d.depth_write, icount,
+                          scissor[0], scissor[1], scissor[2], scissor[3]);
+                      check("first draws");
+                  }
+                  else if (draws_ok % 20000 == 0) check("draw");
               }
 
               void present(uint32_t source_tex, const float uv[4], const std::vector<uint32_t>* cpu_frame, uint32_t cpu_w, uint32_t cpu_h,
@@ -1421,6 +1439,24 @@ jobs:
                   glClearColor(0, 0, 0, 1);
                   glClear(GL_COLOR_BUFFER_BIT);
 
+                  const bool diag = presents < 12 || presents % 300 == 0;
+                  presents++;
+                  if (diag) {
+                      uint32_t src_px = 0, src_gl = 0, src_w = 0, src_h = 0, src_fbo = 0;
+                      if (source_tex < textures.size() && textures[source_tex].valid) {
+                          src_gl = textures[source_tex].gl; src_w = textures[source_tex].w; src_h = textures[source_tex].h;
+                          for (uint32_t i = 0; i < fbos.size(); i++) if (fbos[i].valid && fbos[i].tex == source_tex) {
+                              src_fbo = i;
+                              glBindFramebuffer(GL_FRAMEBUFFER, fbos[i].gl);
+                              src_px = pixel_at(fbos[i].w / 2, fbos[i].h / 2);
+                              glBindFramebuffer(GL_FRAMEBUFFER, default_fbo);
+                              break;
+                          }
+                      }
+                      std::fprintf(stderr, "[gles2] present #%u: drawable %dx%d aspect %.3f source_tex %u (gl %u, %ux%u, fbo %u) centre pixel of source %08X, uv %.2f %.2f %.2f %.2f, draws ok %u dropped %u\n",
+                          presents, W, H, aspect, source_tex, src_gl, src_w, src_h, src_fbo, src_px, uv[0], uv[1], uv[2], uv[3], draws_ok, dropped);
+                      check("present begin");
+                  }
                   // The game's picture, as large as fits at its aspect.
                   float bw = (float)W, bh = (float)H;
                   if (bw / bh > aspect) bw = bh * aspect; else bh = bw / aspect;
@@ -1470,6 +1506,12 @@ jobs:
                       set_attribs(ovl_verts.data());
                       glDrawArrays(GL_TRIANGLES, 0, (GLsizei)ovl_verts.size());
                   }
+                  if (diag) {
+                      const GLenum fb = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+                      std::fprintf(stderr, "[gles2] present #%u: default fbo %u status 0x%x, centre pixel before swap %08X, box %.0fx%.0f\n", presents, default_fbo, fb,
+                          pixel_at(W / 2, H / 2), bw, bh);
+                      check("present end");
+                  }
                   // The default framebuffer's colour renderbuffer must be bound for the swap (SDL presents it).
                   SDL_GL_SwapWindow(g_ios_window);
                   frames_shown++;
@@ -1496,7 +1538,7 @@ jobs:
               GLuint vertex_shader = 0;
               GLuint default_fbo = 0;
               bool packed_ds = false;
-              uint32_t cur_fbo = ~0u, scene_w = 0, scene_h = 0, dropped = 0;
+              uint32_t cur_fbo = ~0u, scene_w = 0, scene_h = 0, dropped = 0, gl_errors = 0;
               int scissor[4] = {0, 0, 0, 0};
               struct {
                   int blend = -1, src = -1, dst = -1, color_write = -1, depth_test = -1, depth_func = -1, depth_write = -1, bias = -1;
@@ -1506,6 +1548,22 @@ jobs:
                   bool uniforms = false;
                   float prim[4], env[4], fog[4], blend_c[4], fill[4], primlod, convert[2], texi[2];
               } st;
+
+              // Diagnostics: GL errors with a label, and a pixel read back, to find where the picture is lost.
+              uint32_t err_logged = 0;
+              void check(const char* where) {
+                  for (int i = 0; i < 4; i++) {
+                      const GLenum e = glGetError();
+                      if (e == GL_NO_ERROR) return;
+                      if (err_logged++ < 40) std::fprintf(stderr, "[gles2] GL error 0x%x at %s\n", e, where);
+                  }
+              }
+              uint32_t pixel_at(int x, int y) {
+                  uint32_t px = 0xDEADBEEF;
+                  glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &px);
+                  return px;
+              }
+              uint32_t draws_ok = 0, presents = 0, programs_ok = 0, programs_bad = 0;
 
               void invalidate_bound() { st.bound[0] = st.bound[1] = ~0u; }
 
@@ -1622,7 +1680,7 @@ jobs:
                   if (!ok) {
                       char log[1024] = {};
                       glGetShaderInfoLog(s, sizeof(log) - 1, nullptr, log);
-                      std::fprintf(stderr, "[gles2] %s shader failed: %s\n", what, log);
+                      std::fprintf(stderr, "[gles2] %s shader failed: %s\n--- source ---\n%s\n--- end ---\n", what, log, src.c_str());
                       glDeleteShader(s);
                       return 0;
                   }
@@ -1668,6 +1726,12 @@ jobs:
                   st.uniforms = false;
                   p.valid = true;
                   return true;
+              }
+              bool link_program_counted(Program& p, const std::string& fs) {
+                  const bool ok = link_program(p, fs);
+                  (ok ? programs_ok : programs_bad)++;
+                  if (programs_ok + programs_bad <= 8 || !ok) std::fprintf(stderr, "[gles2] program #%u %s (ok %u, bad %u)\n", programs_ok + programs_bad, ok ? "linked" : "FAILED", programs_ok, programs_bad);
+                  return ok;
               }
 
               // ---------------------------------------------------- threads (as the sceGxm back)
@@ -1787,6 +1851,23 @@ jobs:
                   std::fprintf(stderr, "[gles2] %s | %s | packed_ds=%d default_fbo=%u\n", (const char*)glGetString(GL_RENDERER),
                       (const char*)glGetString(GL_VERSION), (int)packed_ds, default_fbo);
 
+                  {
+                      GLint tex_size = 0, vv = 0, fv = 0, fbb = 0, rbb = 0;
+                      glGetIntegerv(GL_MAX_TEXTURE_SIZE, &tex_size);
+                      glGetIntegerv(GL_MAX_VARYING_VECTORS, &vv);
+                      glGetIntegerv(GL_MAX_FRAGMENT_UNIFORM_VECTORS, &fv);
+                      glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbb);
+                      glGetIntegerv(GL_RENDERBUFFER_BINDING, &rbb);
+                      GLint range[2] = {0, 0}, prec = 0;
+                      glGetShaderPrecisionFormat(GL_FRAGMENT_SHADER, GL_HIGH_FLOAT, range, &prec);
+                      int dw = 0, dh = 0, ww = 0, wh = 0;
+                      SDL_GL_GetDrawableSize(g_ios_window, &dw, &dh);
+                      SDL_GetWindowSize(g_ios_window, &ww, &wh);
+                      std::fprintf(stderr, "[gles2] max tex %d, varyings %d, frag uniforms %d, highp frag range %d/%d prec %d, bound fbo %d rb %d, drawable %dx%d window %dx%d\n",
+                          tex_size, vv, fv, range[0], range[1], prec, fbb, rbb, dw, dh, ww, wh);
+                      std::fprintf(stderr, "[gles2] extensions: %s\n", ext ? ext : "(none)");
+                      check("init info");
+                  }
                   glEnableVertexAttribArray(0);
                   glEnableVertexAttribArray(1);
                   glEnableVertexAttribArray(2);
@@ -1797,16 +1878,16 @@ jobs:
                       "attribute vec4 aPos;\nattribute vec4 aColor;\nattribute vec4 aUV;\n"
                       "varying vec4 vColor;\nvarying vec4 vUV;\n"
                       "void main() { gl_Position = aPos; vColor = aColor; vUV = aUV; }\n", "vertex");
-                  link_program(present_prog,
+                  link_program_counted(present_prog,
                       "uniform sampler2D uTex0;\nvarying vec4 vColor;\nvarying vec4 vUV;\n"
                       "void main() { gl_FragColor = vec4(texture2D(uTex0, vUV.xy).rgb, 1.0); }\n");
-                  link_program(copy_prog,
+                  link_program_counted(copy_prog,
                       "uniform sampler2D uTex0;\nvarying vec4 vColor;\nvarying vec4 vUV;\n"
                       "void main() { gl_FragColor = texture2D(uTex0, vUV.xy); }\n");
-                  link_program(ui_prog,
+                  link_program_counted(ui_prog,
                       "uniform sampler2D uTex0;\nvarying vec4 vColor;\nvarying vec4 vUV;\n"
                       "void main() { gl_FragColor = vec4(vColor.rgb, vColor.a * texture2D(uTex0, vUV.xy).a); }\n");
-                  link_program(fill_prog,
+                  link_program_counted(fill_prog,
                       "uniform vec4 uFill;\nvarying vec4 vColor;\nvarying vec4 vUV;\n"
                       "void main() { gl_FragColor = uFill; }\n");
 
@@ -1821,7 +1902,8 @@ jobs:
 
                   const float uv[4] = { 0, 0, 1, 1 };
                   present(0, uv, nullptr, 0, 0, 4.0f / 3.0f, {});
-                  std::fprintf(stderr, "[renderer] GLES2 ready\n");
+                  check("init");
+                  std::fprintf(stderr, "[renderer] GLES2 ready (vertex shader %u, builtin programs ok %u bad %u)\n", vertex_shader, programs_ok, programs_bad);
               }
           };
 
